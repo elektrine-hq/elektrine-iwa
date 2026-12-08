@@ -1,0 +1,356 @@
+/* Elektrine Isolated Web App (IWA) Stylesheet
+ * Self-contained tokens matching apps/elektrine/assets/css/app.css (zero external URLs).
+ */
+
+:root,
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --color-base-100: #0c0f14;
+  --color-base-200: #131820;
+  --color-base-300: #222a35;
+  --color-base-content: #dce6f0;
+  --color-muted: #8a99ad;
+  --color-primary: #5ec8ff;
+  --color-primary-content: #03131f;
+  --color-secondary: #8a9cff;
+  --color-secondary-content: #0d1236;
+  --color-accent: #ff6a24;
+  --color-accent-content: #140702;
+  --color-info: #52a8ff;
+  --color-success: #00d492;
+  --color-success-content: #031d14;
+  --color-warning: #ffb900;
+  --color-warning-content: #1c1002;
+  --color-error: #ff4757;
+  --color-error-content: #180205;
+  --color-neutral: #303945;
+  --font-sans: "Geist", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --radius-box: 0rem;
+}
+
+html[data-theme="light"] {
+  color-scheme: light;
+  --color-base-100: #f5f7fa;
+  --color-base-200: #ebeff4;
+  --color-base-300: #d8dfe8;
+  --color-base-content: #121821;
+  --color-muted: #516073;
+  --color-primary: #1f5f99;
+  --color-primary-content: #ffffff;
+  --color-secondary: #4338ca;
+  --color-secondary-content: #ffffff;
+  --color-accent: #b83d0a;
+  --color-accent-content: #ffffff;
+  --color-info: #1d4ed8;
+  --color-success: #047857;
+  --color-success-content: #ffffff;
+  --color-warning: #8a5a00;
+  --color-warning-content: #ffffff;
+  --color-error: #c81e1e;
+  --color-error-content: #ffffff;
+  --color-neutral: #222a35;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  background-color: var(--color-base-100);
+  color: var(--color-base-content);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+code,
+pre,
+.font-mono {
+  font-family: var(--font-mono);
+}
+
+.iwa-shell {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 24px 20px 48px;
+}
+
+.iwa-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 18px;
+  background-color: var(--color-base-200);
+  border: 1px solid var(--color-base-300);
+  border-left: 3px solid var(--color-accent);
+  margin-bottom: 20px;
+}
+
+.iwa-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.iwa-logo {
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--color-base-300);
+  display: block;
+}
+
+.iwa-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.iwa-subtitle {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--color-muted);
+}
+
+.iwa-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.iwa-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 16px;
+  margin-bottom: 16px;
+}
+
+.iwa-card {
+  background-color: var(--color-base-200);
+  border: 1px solid var(--color-base-300);
+  padding: 16px 18px;
+}
+
+.iwa-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 10px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--color-base-300);
+}
+
+.iwa-card-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-primary);
+}
+
+.iwa-kv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.iwa-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.iwa-kv-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--color-muted);
+}
+
+.iwa-kv-value {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  word-break: break-all;
+  background-color: var(--color-base-100);
+  border: 1px solid var(--color-base-300);
+  padding: 6px 8px;
+}
+
+.iwa-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.iwa-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  border: 1px solid var(--color-base-300);
+  background-color: var(--color-base-100);
+  color: var(--color-base-content);
+}
+
+.iwa-badge-ok {
+  border-color: var(--color-success);
+  color: var(--color-success);
+}
+
+.iwa-badge-warn {
+  border-color: var(--color-warning);
+  color: var(--color-warning);
+}
+
+.iwa-badge-err {
+  border-color: var(--color-error);
+  color: var(--color-error);
+}
+
+.iwa-badge-info {
+  border-color: var(--color-primary);
+  color: var(--color-primary);
+}
+
+.iwa-dot {
+  width: 7px;
+  height: 7px;
+  display: inline-block;
+  background-color: currentColor;
+}
+
+.iwa-form-row {
+  display: grid;
+  grid-template-columns: 1fr 110px;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.iwa-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+
+.iwa-field label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--color-muted);
+}
+
+.iwa-input,
+.iwa-select {
+  width: 100%;
+  background-color: var(--color-base-100);
+  color: var(--color-base-content);
+  border: 1px solid var(--color-base-300);
+  padding: 7px 9px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  border-radius: var(--radius-box);
+}
+
+.iwa-input:focus,
+.iwa-select:focus {
+  outline: 1px solid var(--color-accent);
+  border-color: var(--color-accent);
+}
+
+.iwa-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.iwa-btn {
+  cursor: pointer;
+  border: 1px solid var(--color-base-300);
+  background-color: var(--color-base-100);
+  color: var(--color-base-content);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 7px 12px;
+  border-radius: var(--radius-box);
+}
+
+.iwa-btn:hover:not(:disabled) {
+  border-color: var(--color-primary);
+  color: var(--color-primary);
+}
+
+.iwa-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.iwa-btn-primary {
+  background-color: var(--color-primary);
+  border-color: var(--color-primary);
+  color: var(--color-primary-content);
+}
+
+.iwa-btn-primary:hover:not(:disabled) {
+  color: var(--color-primary-content);
+  filter: brightness(1.08);
+}
+
+.iwa-btn-accent {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+
+.iwa-btn-sm {
+  padding: 4px 8px;
+  font-size: 10px;
+}
+
+.iwa-log {
+  margin-top: 10px;
+  background-color: var(--color-base-100);
+  border: 1px solid var(--color-base-300);
+  padding: 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow-y: auto;
+  color: var(--color-base-content);
+}
+
+.iwa-footer {
+  margin-top: 20px;
+  padding-top: 12px;
+  border-top: 1px solid var(--color-base-300);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-muted);
+}

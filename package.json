@@ -1,0 +1,23 @@
+{
+  "name": "elektrine-iwa",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Elektrine Isolated Web App (.swbn) builder, verifier, and Direct Sockets / local WASM enclave client.",
+  "scripts": {
+    "build": "node scripts/build_iwa.mjs",
+    "build:iwa": "node scripts/build_iwa.mjs",
+    "verify": "node scripts/build_iwa.mjs --verify",
+    "test": "node --test iwa/iwa_and_direct_sockets.test.js"
+  },
+  "dependencies": {
+    "@noble/curves": "^2.4.0",
+    "@noble/hashes": "^2.4.0"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^7.3.1",
+    "svelte": "^5.57.3",
+    "vite": "^8.3.8"
+  }
+}

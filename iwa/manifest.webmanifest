@@ -1,0 +1,26 @@
+{
+  "name": "Elektrine",
+  "short_name": "Elektrine",
+  "description": "Zero-trust Isolated Web App shell for Elektrine with Direct Sockets (RA-TLS TCP, 1024B Nox UDP, loopback bridge), local elektrine-wasm enclave, and OPFS Oblivious Container.",
+  "version": "1.0.0",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "isolated_storage": true,
+  "background_color": "#0c0f14",
+  "theme_color": "#0c0f14",
+  "permissions_policy": {
+    "direct-sockets": ["self"],
+    "direct-sockets-private": ["self"],
+    "cross-origin-isolated": ["self"]
+  },
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
