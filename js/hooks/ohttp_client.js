@@ -281,6 +281,7 @@ export async function ohttpFetch(relayUrl, keyConfig, reqOpts) {
 
   const res = await fetch(relayUrl, {
     method: "POST",
+    credentials: "omit",
     headers: {
       "content-type": "message/ohttp-req",
       accept: "message/ohttp-res",
@@ -368,6 +369,43 @@ function normalizeBhttpHeaders(headers, defaultAccept) {
  * Pass `frontPadding: false` to opt out, or an options object to customize
  * `createFrontShapedOhttpFetch`.
  */
+const DEFAULT_OHTTP_ALLOWED_PREFIXES = [
+  "/api/kt/",
+  "/api/pir/",
+  "/api/dropboxes/",
+  "/api/p2p-drop/",
+  "/api/chat/mls/hidden-buckets",
+  "/api/edge/unfurl",
+  "/api/edge/attestations",
+  "/api/attestations/",
+  "/dns-query/oblivious",
+  "/login/monarch/blind",
+  "/login/opaque/",
+  "/api/auth/opaque/",
+];
+
+function normalizePathFromInput(input) {
+  const raw = typeof input === "string" ? input : String(input?.url || "");
+  if (raw.startsWith("/")) return raw;
+  try {
+    const parsed = new URL(raw);
+    return `${parsed.pathname}${parsed.search}`;
+  } catch {
+    return raw;
+  }
+}
+
+function encodeBodyToBytes(body) {
+  if (body == null) return new Uint8Array(0);
+  if (body instanceof Uint8Array) return body;
+  if (body instanceof ArrayBuffer) return new Uint8Array(body);
+  if (ArrayBuffer.isView(body)) {
+    return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+  }
+  if (typeof body === "string") return textEncoder.encode(body);
+  return textEncoder.encode(String(body));
+}
+
 export function createOhttpFetch({
   relayUrl = "/api/ohttp",
   gatewayConfigUrl = "/.well-known/ohttp-gateway",
@@ -376,6 +414,7 @@ export function createOhttpFetch({
   fallbackDirect = true,
   frontPadding = true,
   frontOptions = null,
+  matchRequest = null,
 } = {}) {
   let cachedKeyConfigPromise = null;
 
@@ -384,6 +423,7 @@ export function createOhttpFetch({
       cachedKeyConfigPromise = (async () => {
         const res = await fetchImpl(gatewayConfigUrl, {
           method: "GET",
+          credentials: "omit",
           headers: { accept: "application/ohttp-keys" },
         });
         if (!res.ok) {
@@ -401,32 +441,42 @@ export function createOhttpFetch({
   }
 
   function isOhttpLookup(input, init = {}) {
-    const url = typeof input === "string" ? input : String(input?.url || "");
+    if (!relayUrl) return false;
     const method = String(init?.method || "GET").toUpperCase();
-    return Boolean(relayUrl) && method === "GET" && url.startsWith("/api/kt/");
+    if (!["GET", "POST", "PUT", "DELETE"].includes(method)) return false;
+    if (typeof matchRequest === "function") {
+      return Boolean(matchRequest(input, init));
+    }
+    const path = normalizePathFromInput(input);
+    return DEFAULT_OHTTP_ALLOWED_PREFIXES.some((prefix) => path.startsWith(prefix));
   }
 
   async function ohttpWrappedFetch(input, init = {}) {
-    const url = typeof input === "string" ? input : String(input?.url || "");
     if (!isOhttpLookup(input, init)) {
       return fetchImpl(input, init);
     }
 
+    const path = normalizePathFromInput(input);
+    const method = String(init?.method || "GET").toUpperCase();
+    const bodyBytes = method === "GET" ? new Uint8Array(0) : encodeBodyToBytes(init?.body);
+
     try {
       const keyConfig = await loadKeyConfig();
-      const acceptHeader = url === "/api/kt/checkpoint" ? "text/plain" : "application/json";
+      const acceptHeader = path === "/api/kt/checkpoint" ? "text/plain" : "application/json";
       const bhttpHeaders = normalizeBhttpHeaders(init?.headers, acceptHeader);
       const rawReq = encodeBhttpRequest({
-        method: "GET",
+        method,
         scheme: "https",
         authority,
-        path: url,
+        path,
         headers: bhttpHeaders,
+        body: bodyBytes,
       });
       const padded = padToBucket(rawReq, 256);
       const { encapsulatedRequest, context } = await encapsulateOhttpRequest(keyConfig, padded);
       const relayInit = {
         method: "POST",
+        credentials: "omit",
         headers: {
           "content-type": "message/ohttp-req",
           accept: "message/ohttp-res",

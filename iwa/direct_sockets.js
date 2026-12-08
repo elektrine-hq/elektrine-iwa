@@ -1277,6 +1277,7 @@ export function createUdpOrFallbackTransport({
       fetchImpl,
       frontPadding: false,
       fallbackDirect: true,
+      matchRequest: (_input, init) => Boolean(init?.headers?.["x-elektrine-nox-cell"]),
     });
     const inbox = [];
     let txSeq = 0;
@@ -1294,6 +1295,7 @@ export function createUdpOrFallbackTransport({
         const cell = encodeNoxCell(payload, { cellType, flags, sequence: seq });
         const res = await wrappedFetch(ohttpRelayUrl, {
           method: "POST",
+          credentials: "omit",
           headers: {
             "content-type": "application/octet-stream",
             "x-elektrine-nox-cell": "1",

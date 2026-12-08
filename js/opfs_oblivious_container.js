@@ -34,6 +34,9 @@ export {
 
 const PREF_STORAGE_KEY = "elektrine:opfs-oblivious-config:v1"
 const encoder = new TextEncoder()
+// Keep hidden-volume mode strictly in volatile RAM so localStorage never reveals
+// whether a plausible-deniability hidden volume is configured.
+let sessionHiddenEnabled = false
 
 function prefStorage() {
   try {
@@ -60,7 +63,7 @@ export function getContainerPreference() {
   const defaults = {
     enabled: false,
     sizeBytes: DEFAULT_CONTAINER_SIZE,
-    hiddenEnabled: false
+    hiddenEnabled: sessionHiddenEnabled
   }
   try {
     const raw = prefStorage()?.getItem(PREF_STORAGE_KEY)
@@ -72,7 +75,7 @@ export function getContainerPreference() {
     return {
       enabled: Boolean(parsed?.enabled),
       sizeBytes,
-      hiddenEnabled: Boolean(parsed?.hiddenEnabled)
+      hiddenEnabled: sessionHiddenEnabled
     }
   } catch (_err) {
     return defaults
@@ -81,21 +84,22 @@ export function getContainerPreference() {
 
 export function setContainerPreference(patch = {}) {
   const current = getContainerPreference()
-  const next = {
+  if (patch.hiddenEnabled !== undefined) {
+    sessionHiddenEnabled = Boolean(patch.hiddenEnabled)
+  }
+  const persisted = {
     enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : current.enabled,
     sizeBytes:
       patch.sizeBytes !== undefined && isValidContainerSize(patch.sizeBytes)
         ? patch.sizeBytes
-        : current.sizeBytes,
-    hiddenEnabled:
-      patch.hiddenEnabled !== undefined ? Boolean(patch.hiddenEnabled) : current.hiddenEnabled
+        : current.sizeBytes
   }
   try {
-    prefStorage()?.setItem(PREF_STORAGE_KEY, JSON.stringify(next))
+    prefStorage()?.setItem(PREF_STORAGE_KEY, JSON.stringify(persisted))
   } catch (_err) {
     // Ignore restricted storage errors.
   }
-  return next
+  return { ...persisted, hiddenEnabled: sessionHiddenEnabled }
 }
 
 /**
