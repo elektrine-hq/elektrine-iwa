@@ -1,19 +1,14 @@
 <script>
   import { onMount } from "svelte";
   import {
-    DirectTcpChannel,
-    DirectUdpChannel,
-    LocalLoopbackBridgeServer,
-    NOX_CELL_BYTES,
-    NOX_CELL_TYPE_DATA,
-    NOX_CELL_TYPE_STUN,
-    NOX_CELL_TYPE_WIREGUARD,
-    encodeNoxCell,
     extractWebBundleIdFromOrigin,
     getDirectSocketsCapabilities,
-    openAttestedTcpChannel,
     selectTransportStrategy,
   } from "./direct_sockets.js";
+  import {
+    createOhttpFetch,
+    parseOhttpKeyConfigList,
+  } from "../js/hooks/ohttp_client.js";
   import {
     BLOCK_SIZE,
     CONTAINER_FILENAME,
@@ -50,37 +45,18 @@
         (!BUILD_BUNDLE_ID || liveBundleId === BUILD_BUNDLE_ID),
     ),
   );
-  let datagramStrategy = $derived(
+  let transportStrategy = $derived(
     selectTransportStrategy({
       env: capabilities.udp ? { UDPSocket: globalThis.UDPSocket } : {},
-      webTransportUrl: "https://elektrine.com/wt",
       ohttpRelayUrl: "https://elektrine.com/api/ohttp",
     }),
   );
 
-  // Direct TCP probe state
-  let tcpHost = $state("mx.elektrine.com");
-  let tcpPort = $state(443);
-  let tcpMode = $state("ra-tls");
-  let tcpExpectedMeasurement = $state("");
-  let tcpProbing = $state(false);
-  let tcpLog = $state("Ready. Select RA-TLS Edge, IMAPS (993), or Submission (465) and probe.");
-
-  // Direct UDP probe state
-  let udpHost = $state("nox.elektrine.com");
-  let udpPort = $state(4433);
-  let udpKind = $state("nox");
-  let udpPayload = $state("elektrine-iwa-nox-probe");
-  let udpProbing = $state(false);
-  let udpLog = $state("Ready. Every datagram is framed as a fixed 1024-byte Nox/WireGuard cell.");
-
-  // Loopback bridge state
-  let bridgeProtocol = $state("imap");
-  let bridgePort = $state(1143);
-  let bridgeRunning = $state(false);
-  let bridgeBoundPort = $state(null);
-  let bridgeStatus = $state("Stopped (loopback 127.0.0.1 only)");
-  let activeBridge = null;
+  // OHTTP gateway test state
+  let ohttpGatewayConfigUrl = $state("https://elektrine.com/.well-known/ohttp-gateway");
+  let ohttpRelayUrl = $state("https://elektrine.com/api/ohttp");
+  let ohttpProbing = $state(false);
+  let ohttpLog = $state("Ready. Fetch /.well-known/ohttp-gateway and verify an OHTTP /api/kt/head round-trip.");
 
   // WASM enclave + OPFS container state
   let wasmStatus = $state("standby");
@@ -174,165 +150,45 @@
     }
   }
 
-  function applyTcpPreset(host, port, mode) {
-    tcpHost = host;
-    tcpPort = port;
-    tcpMode = mode;
-  }
-
-  function applyUdpPreset(host, port, kind) {
-    udpHost = host;
-    udpPort = port;
-    udpKind = kind;
-  }
-
-  async function runTcpProbe() {
-    tcpProbing = true;
+  async function runOhttpGatewayTest() {
+    ohttpProbing = true;
     const started = performance.now();
-    const controller = new AbortController();
-    const portNum = Number(tcpPort);
-
     try {
-      if (!capabilities.tcp) {
-        tcpLog =
-          "TCPSocket unavailable outside an installed Chromium Isolated Web App.\n" +
-          `Target: ${tcpHost}:${portNum} (${tcpMode.toUpperCase()})\n` +
-          "Install elektrine.swbn in Chromium to enable zero-WebPKI Direct Sockets TCP.";
-        return;
-      }
-
-      if (tcpMode === "ra-tls") {
-        const measurement = tcpExpectedMeasurement.trim();
-        if (!/^[0-9a-f]{96}$/i.test(measurement)) {
-          tcpLog =
-            "RA-TLS mode requires a pinned 96-hex-char SHA-384 UKI measurement.\n" +
-            "Refusing to connect without an explicit hardware pin (zero trust in WebPKI).";
-          return;
-        }
-        const channel = await openAttestedTcpChannel({
-          host: tcpHost,
-          port: portNum,
-          expectedUkiMeasurements: [measurement],
-          timeoutMs: 8000,
-          signal: controller.signal,
-        });
-        const elapsed = Math.round(performance.now() - started);
-        tcpLog =
-          `RA-TLS VERIFIED in ${elapsed}ms\n` +
-          `Peer: ${channel.remoteAddress}:${channel.remotePort}\n` +
-          `Generation: ${channel.attestation.generation || "custom"}\n` +
-          `Measurement: ${channel.attestation.measurementHex}`;
-        await channel.close();
-      } else {
-        const channel = new DirectTcpChannel(tcpHost, portNum, { defaultTimeoutMs: 6000 });
-        await channel.open({ signal: controller.signal, timeoutMs: 6000 });
-        const elapsed = Math.round(performance.now() - started);
-        const peer = `${channel.remoteAddress}:${channel.remotePort}`;
-        let bannerText = "(no immediate banner)";
-        try {
-          const chunk = await channel.readChunk({ timeoutMs: 1500 });
-          if (chunk && chunk.byteLength > 0) {
-            bannerText = new TextDecoder().decode(chunk.subarray(0, 200)).trim();
-          }
-        } catch {
-          // Many TLS/edge ports wait for ClientHello first.
-        }
-        await channel.close();
-        tcpLog =
-          `TCP CONNECTED in ${elapsed}ms\n` +
-          `Peer: ${peer}\n` +
-          `Banner: ${bannerText}`;
-      }
-    } catch (err) {
-      const elapsed = Math.round(performance.now() - started);
-      tcpLog = `TCP probe failed after ${elapsed}ms (${err?.code || "ERROR"}):\n${err?.message || err}`;
-    } finally {
-      tcpProbing = false;
-    }
-  }
-
-  async function runUdpProbe() {
-    udpProbing = true;
-    const started = performance.now();
-    const portNum = Number(udpPort);
-    const cellType =
-      udpKind === "stun"
-        ? NOX_CELL_TYPE_STUN
-        : udpKind === "quic"
-          ? NOX_CELL_TYPE_WIREGUARD
-          : NOX_CELL_TYPE_DATA;
-
-    try {
-      const previewCell = encodeNoxCell(udpPayload, { cellType, sequence: 1 });
-      if (!capabilities.udp) {
-        udpLog =
-          `Built fixed ${previewCell.byteLength}-byte Nox cell (type=0x${cellType.toString(16).padStart(2, "0")}).\n` +
-          `UDPSocket unavailable outside Chromium IWA; automatic fallback strategy: ${datagramStrategy.toUpperCase()}.`;
-        return;
-      }
-
-      const channel = new DirectUdpChannel({
-        remoteAddress: udpHost,
-        remotePort: portNum,
-        defaultTimeoutMs: 5000,
+      const cfgUrl = ohttpGatewayConfigUrl.trim();
+      const relay = ohttpRelayUrl.trim();
+      const cfgRes = await fetch(cfgUrl, {
+        method: "GET",
+        credentials: "omit",
+        headers: { accept: "application/ohttp-keys" },
       });
-      await channel.open({ timeoutMs: 5000 });
-      const sent = await channel.sendCell(udpPayload, { cellType, timeoutMs: 3000 });
-      let replyLine = "No UDP reply within 1500ms (datagram sent cleanly).";
-      try {
-        const reply = await channel.receiveCell({ timeoutMs: 1500, skipCover: true });
-        if (reply) {
-          replyLine = `Reply cell seq=${reply.sequence}, payload=${reply.payload.byteLength}B / ${reply.rawLength}B`;
-        }
-      } catch {
-        // Timeout waiting for UDP echo is normal for one-way probes.
+      if (!cfgRes.ok) {
+        throw new Error(`KeyConfig HTTP ${cfgRes.status}`);
       }
-      await channel.close();
-      const elapsed = Math.round(performance.now() - started);
-      udpLog =
-        `UDP CELL SENT (${sent.bytesSent}B, seq=${sent.sequence}) in ${elapsed}ms\n` +
-        `Target: ${udpHost}:${portNum}\n${replyLine}`;
-    } catch (err) {
-      const elapsed = Math.round(performance.now() - started);
-      udpLog = `UDP probe failed after ${elapsed}ms (${err?.code || "ERROR"}):\n${err?.message || err}`;
-    } finally {
-      udpProbing = false;
-    }
-  }
+      const cfgBytes = new Uint8Array(await cfgRes.arrayBuffer());
+      const configs = parseOhttpKeyConfigList(cfgBytes);
 
-  async function toggleLoopbackBridge() {
-    if (bridgeRunning && activeBridge) {
-      await activeBridge.stop();
-      activeBridge = null;
-      bridgeRunning = false;
-      bridgeBoundPort = null;
-      bridgeStatus = "Stopped (loopback 127.0.0.1 only)";
-      return;
-    }
-
-    if (!capabilities.tcpServer) {
-      bridgeStatus = "TCPServerSocket unavailable (requires Chromium IWA direct-sockets-private)";
-      return;
-    }
-
-    try {
-      activeBridge = new LocalLoopbackBridgeServer({
-        host: "127.0.0.1",
-        localPort: Number(bridgePort) || 0,
-        protocol: bridgeProtocol,
-        sendGreeting: true,
-        onError: (err) => {
-          bridgeStatus = `Bridge error: ${err?.message || err}`;
-        },
+      const ohttpFetch = createOhttpFetch({
+        relayUrl: relay,
+        gatewayConfigUrl: cfgUrl,
+        authority: new URL(cfgUrl).host,
+        fallbackDirect: false,
+        frontPadding: false,
       });
-      await activeBridge.start({ timeoutMs: 5000 });
-      bridgeRunning = true;
-      bridgeBoundPort = activeBridge.localPort;
-      bridgeStatus = `Listening on ${activeBridge.localAddress}:${activeBridge.localPort} (${bridgeProtocol.toUpperCase()})`;
+      const ktRes = await ohttpFetch("/api/kt/head", { method: "GET" });
+      if (!ktRes.ok) {
+        throw new Error(`OHTTP /api/kt/head HTTP ${ktRes.status}`);
+      }
+      const head = await ktRes.json();
+      const elapsed = Math.round(performance.now() - started);
+      ohttpLog =
+        `OHTTP GATEWAY VERIFIED in ${elapsed}ms\n` +
+        `KeyConfigs parsed: ${configs.length} (keyId=${configs[0].keyId})\n` +
+        `KT Head over OHTTP: size=${head.size}, timestamp=${head.timestamp}`;
     } catch (err) {
-      activeBridge = null;
-      bridgeRunning = false;
-      bridgeStatus = `Bridge start failed: ${err?.message || err}`;
+      const elapsed = Math.round(performance.now() - started);
+      ohttpLog = `OHTTP gateway test failed after ${elapsed}ms:\n${err?.message || err}`;
+    } finally {
+      ohttpProbing = false;
     }
   }
 
@@ -344,13 +200,6 @@
     }
     refreshCapabilities();
     refreshOpfsStatus();
-
-    return () => {
-      if (activeBridge) {
-        activeBridge.stop().catch(() => {});
-        activeBridge = null;
-      }
-    };
   });
 </script>
 
@@ -361,7 +210,7 @@
       <div>
         <h1 class="iwa-title">Elektrine Isolated Web App</h1>
         <p class="iwa-subtitle">
-          Signed Web Bundle v{BUILD_VERSION} &middot; Zero-WebPKI Direct Sockets &amp; Local WASM Enclave
+          Signed Web Bundle v{BUILD_VERSION} &middot; OHTTP Gateway, Local WASM Enclave &amp; OPFS Container
         </p>
       </div>
     </div>
@@ -402,7 +251,7 @@
 
     <article class="iwa-card">
       <div class="iwa-card-header">
-        <h2 class="iwa-card-title">Direct Sockets &amp; Isolation</h2>
+        <h2 class="iwa-card-title">Environment &amp; Isolation Status</h2>
         <button type="button" class="iwa-btn iwa-btn-sm" onclick={refreshCapabilities}>
           Re-check
         </button>
@@ -431,135 +280,70 @@
       </div>
       <div class="iwa-kv-list" style="margin-top: 12px;">
         <div class="iwa-kv">
-          <span class="iwa-kv-label">Selected Datagram Transport Strategy</span>
-          <div class="iwa-kv-value">
-            {datagramStrategy} (fixed {NOX_CELL_BYTES}-byte Nox/WireGuard cells)
-          </div>
-        </div>
-        <div class="iwa-kv">
-          <span class="iwa-kv-label">Loopback Mail Bridge (127.0.0.1)</span>
-          <div class="iwa-kv-value">{bridgeStatus}</div>
+          <span class="iwa-kv-label">Selected Transport Strategy</span>
+          <div class="iwa-kv-value">{transportStrategy}</div>
         </div>
       </div>
-      <div class="iwa-form-row" style="margin-top: 10px;">
-        <select class="iwa-select" bind:value={bridgeProtocol} aria-label="Loopback bridge protocol">
-          <option value="imap">IMAP4rev2 Bridge</option>
-          <option value="smtp">ESMTP Submission Bridge</option>
-          <option value="jmap">JMAP Local Bridge</option>
-        </select>
-        <input
-          class="iwa-input"
-          type="number"
-          min="0"
-          max="65535"
-          bind:value={bridgePort}
-          aria-label="Loopback port"
-        />
-      </div>
-      <button type="button" class="iwa-btn iwa-btn-accent" onclick={toggleLoopbackBridge}>
-        {bridgeRunning ? `Stop Bridge (:${bridgeBoundPort})` : "Start 127.0.0.1 Bridge"}
-      </button>
     </article>
   </section>
 
   <section class="iwa-grid">
     <article class="iwa-card">
       <div class="iwa-card-header">
-        <h2 class="iwa-card-title">Direct TCP Probe (RA-TLS / IMAPS / Edge)</h2>
-        <span class="iwa-badge iwa-badge-info">Zero-WebPKI</span>
-      </div>
-      <div class="iwa-presets">
-        <button
-          type="button"
-          class="iwa-btn iwa-btn-sm"
-          onclick={() => applyTcpPreset("mx.elektrine.com", 443, "ra-tls")}
-        >
-          RA-TLS Edge :443
-        </button>
-        <button
-          type="button"
-          class="iwa-btn iwa-btn-sm"
-          onclick={() => applyTcpPreset("mail.elektrine.com", 993, "raw")}
-        >
-          IMAPS :993
-        </button>
-        <button
-          type="button"
-          class="iwa-btn iwa-btn-sm"
-          onclick={() => applyTcpPreset("mail.elektrine.com", 465, "raw")}
-        >
-          SMTPS :465
-        </button>
-      </div>
-      <div class="iwa-form-row">
-        <input class="iwa-input" type="text" bind:value={tcpHost} placeholder="host" aria-label="TCP host" />
-        <input class="iwa-input" type="number" min="1" max="65535" bind:value={tcpPort} aria-label="TCP port" />
+        <h2 class="iwa-card-title">OHTTP Gateway Test</h2>
+        <span class="iwa-badge iwa-badge-info">RFC 9458</span>
       </div>
       <div class="iwa-field">
-        <label for="tcp-mode">Handshake Mode</label>
-        <select id="tcp-mode" class="iwa-select" bind:value={tcpMode}>
-          <option value="ra-tls">RA-TLS (AMD SEV-SNP SNP_GET_REPORT pin)</option>
-          <option value="raw">Raw Direct TCP Connect / Banner</option>
-        </select>
+        <label for="ohttp-key-config-url">Gateway KeyConfig URL</label>
+        <input
+          id="ohttp-key-config-url"
+          class="iwa-input"
+          type="url"
+          bind:value={ohttpGatewayConfigUrl}
+        />
       </div>
-      {#if tcpMode === "ra-tls"}
-        <div class="iwa-field">
-          <label for="uki-pin">Pinned UKI Measurement (96-char SHA-384 hex)</label>
-          <input
-            id="uki-pin"
-            class="iwa-input"
-            type="text"
-            bind:value={tcpExpectedMeasurement}
-            placeholder="96 hex chars (AMD SEV-SNP launch measurement)"
-          />
-        </div>
-      {/if}
-      <button type="button" class="iwa-btn iwa-btn-primary" disabled={tcpProbing} onclick={runTcpProbe}>
-        {tcpProbing ? "Probing TCP..." : "Run Direct TCP Probe"}
+      <div class="iwa-field">
+        <label for="ohttp-relay-url">OHTTP Relay URL</label>
+        <input
+          id="ohttp-relay-url"
+          class="iwa-input"
+          type="url"
+          bind:value={ohttpRelayUrl}
+        />
+      </div>
+      <button type="button" class="iwa-btn iwa-btn-primary" disabled={ohttpProbing} onclick={runOhttpGatewayTest}>
+        {ohttpProbing ? "Testing OHTTP Gateway..." : "Run OHTTP Gateway Test"}
       </button>
-      <pre class="iwa-log">{tcpLog}</pre>
+      <pre class="iwa-log">{ohttpLog}</pre>
     </article>
 
     <article class="iwa-card">
       <div class="iwa-card-header">
-        <h2 class="iwa-card-title">Direct UDP Probe (Nox / QUIC / STUN)</h2>
-        <span class="iwa-badge iwa-badge-info">1024B Cell</span>
+        <h2 class="iwa-card-title">OPFS Oblivious Container</h2>
+        <span class={opfsSupported ? "iwa-badge iwa-badge-ok" : "iwa-badge iwa-badge-warn"}>
+          {opfsSupported ? "OPFS Ready" : "Unavailable"}
+        </span>
       </div>
-      <div class="iwa-presets">
-        <button
-          type="button"
-          class="iwa-btn iwa-btn-sm"
-          onclick={() => applyUdpPreset("nox.elektrine.com", 4433, "nox")}
-        >
-          Nox Mix :4433
+      <div class="iwa-kv-list">
+        <div class="iwa-kv">
+          <span class="iwa-kv-label">Container File ({BLOCK_SIZE}B AES-256-GCM Blocks)</span>
+          <div class="iwa-kv-value">
+            {CONTAINER_FILENAME} &mdash;
+            {opfsContainerPresent
+              ? `Allocated (${formatMiB(opfsContainerBytes)})`
+              : `Not initialized (default ${formatMiB(opfsPref.sizeBytes)})`}
+          </div>
+        </div>
+        <div class="iwa-kv">
+          <span class="iwa-kv-label">Isolated Origin Storage Quota</span>
+          <div class="iwa-kv-value">{opfsQuotaText}</div>
+        </div>
+      </div>
+      <div style="margin-top: 12px;">
+        <button type="button" class="iwa-btn" onclick={refreshOpfsStatus}>
+          Refresh OPFS Status
         </button>
-        <button
-          type="button"
-          class="iwa-btn iwa-btn-sm"
-          onclick={() => applyUdpPreset("edge.elektrine.com", 51820, "quic")}
-        >
-          QUIC / WG :51820
-        </button>
-        <button
-          type="button"
-          class="iwa-btn iwa-btn-sm"
-          onclick={() => applyUdpPreset("stun.elektrine.com", 3478, "stun")}
-        >
-          STUN :3478
-        </button>
       </div>
-      <div class="iwa-form-row">
-        <input class="iwa-input" type="text" bind:value={udpHost} placeholder="remoteAddress" aria-label="UDP host" />
-        <input class="iwa-input" type="number" min="1" max="65535" bind:value={udpPort} aria-label="UDP port" />
-      </div>
-      <div class="iwa-field">
-        <label for="udp-payload">Cell Payload (padded to 1024B with CSPRNG)</label>
-        <input id="udp-payload" class="iwa-input" type="text" bind:value={udpPayload} />
-      </div>
-      <button type="button" class="iwa-btn iwa-btn-primary" disabled={udpProbing} onclick={runUdpProbe}>
-        {udpProbing ? "Sending 1024B Cell..." : "Send Direct UDP Cell"}
-      </button>
-      <pre class="iwa-log">{udpLog}</pre>
     </article>
   </section>
 
@@ -597,35 +381,6 @@
           onclick={bootLocalWasmEnclave}
         >
           {wasmStatus === "ready" ? "Re-verify WASM Enclave" : "Boot Local WASM Enclave"}
-        </button>
-      </div>
-    </article>
-
-    <article class="iwa-card">
-      <div class="iwa-card-header">
-        <h2 class="iwa-card-title">OPFS Oblivious Container</h2>
-        <span class={opfsSupported ? "iwa-badge iwa-badge-ok" : "iwa-badge iwa-badge-warn"}>
-          {opfsSupported ? "OPFS Ready" : "Unavailable"}
-        </span>
-      </div>
-      <div class="iwa-kv-list">
-        <div class="iwa-kv">
-          <span class="iwa-kv-label">Container File ({BLOCK_SIZE}B AES-256-GCM Blocks)</span>
-          <div class="iwa-kv-value">
-            {CONTAINER_FILENAME} &mdash;
-            {opfsContainerPresent
-              ? `Allocated (${formatMiB(opfsContainerBytes)})`
-              : `Not initialized (default ${formatMiB(opfsPref.sizeBytes)})`}
-          </div>
-        </div>
-        <div class="iwa-kv">
-          <span class="iwa-kv-label">Isolated Origin Storage Quota</span>
-          <div class="iwa-kv-value">{opfsQuotaText}</div>
-        </div>
-      </div>
-      <div style="margin-top: 12px;">
-        <button type="button" class="iwa-btn" onclick={refreshOpfsStatus}>
-          Refresh OPFS Status
         </button>
       </div>
     </article>

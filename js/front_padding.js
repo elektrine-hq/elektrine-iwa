@@ -351,20 +351,24 @@ export class FrontBudgetTracker {
     this.realBytes += n
   }
 
-  remainingDummyBytes() {
+  remainingDummyBytes(dummyBytes = null) {
     if (this.realBytes <= 0 || this.maxOverheadRatio <= 0) return 0
-    const maxAllowed = Math.floor(this.realBytes * this.maxOverheadRatio)
+    const rawAllowed = this.realBytes * this.maxOverheadRatio
+    const maxAllowed =
+      Number.isFinite(dummyBytes) && dummyBytes > 0
+        ? Math.ceil(rawAllowed / dummyBytes - 1e-9) * dummyBytes
+        : Math.floor(rawAllowed)
     return Math.max(0, maxAllowed - this.dummyBytes - this.reservedDummyBytes)
   }
 
   availableDummies(dummyBytes) {
     if (!Number.isFinite(dummyBytes) || dummyBytes <= 0) return 0
-    return Math.floor(this.remainingDummyBytes() / dummyBytes)
+    return Math.floor(this.remainingDummyBytes(dummyBytes) / dummyBytes)
   }
 
   reserveDummy(dummyBytes) {
     if (!Number.isFinite(dummyBytes) || dummyBytes <= 0) return false
-    if (dummyBytes > this.remainingDummyBytes()) return false
+    if (dummyBytes > this.remainingDummyBytes(dummyBytes)) return false
     this.reservedDummyBytes += dummyBytes
     return true
   }

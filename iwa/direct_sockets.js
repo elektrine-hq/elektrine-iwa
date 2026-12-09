@@ -3,8 +3,7 @@
  *
  * Wraps Chromium's Isolated Web App Direct Sockets API:
  * - `TCPSocket` (`DirectTcpChannel` + zero-WebPKI RA-TLS / AMD SEV-SNP `openAttestedTcpChannel`)
- * - `UDPSocket` (`DirectUdpChannel` with fixed 1024-byte Nox/WireGuard cells + WebTransport/OHTTP fallback)
- * - `TCPServerSocket` (`LocalLoopbackBridgeServer` strictly bound to loopback for IMAP/SMTP/JMAP bridging)
+ * - `UDPSocket` (`DirectUdpChannel` with fixed 1024-byte Nox/WireGuard cells + OHTTP fallback)
  */
 
 import {
@@ -15,7 +14,6 @@ import {
   utf8Bytes,
   verifySevSnpHardwareChain,
 } from "../js/hooks/sev_snp_browser_verify.js";
-import { WebTransportClient, FRAME_STATE_UPDATE } from "../js/webtransport_client.js";
 import { createOhttpFetch } from "../js/hooks/ohttp_client.js";
 
 export const DEFAULT_MAX_FRAME_BYTES = 1024 * 1024;
@@ -37,14 +35,7 @@ export const RA_TLS_RECORD_ATTESTATION = 0x02;
 export const RA_TLS_RECORD_CLIENT_ACK = 0x03;
 export const RA_TLS_RECORD_ALERT = 0x15;
 
-export const LOOPBACK_PROTOCOL_GREETINGS = Object.freeze({
-  imap: "* OK [CAPABILITY IMAP4rev2] Elektrine IWA Loopback IMAP Bridge ready\r\n",
-  smtp: "220 127.0.0.1 ESMTP Elektrine IWA Loopback SMTP Bridge ready\r\n",
-  jmap: null,
-});
-
 const RA_TLS_BINDING_DOMAIN = utf8Bytes("elektrine-ra-tls-v1\0");
-const ALLOWED_LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
 const BASE32_BUNDLE_ID_RE = /^[a-z2-7]{56}$/;
 const HEX_MEASUREMENT_RE = /^[0-9a-f]{96}$/i;
 
@@ -240,9 +231,7 @@ export function getDirectSocketsCapabilities(env = globalThis) {
  */
 export function selectTransportStrategy({
   env = globalThis,
-  webTransportUrl = null,
   ohttpRelayUrl = null,
-  webTransportCtor,
   udpSocketCtor,
 } = {}) {
   const hasUdp =
@@ -250,11 +239,6 @@ export function selectTransportStrategy({
     (udpSocketCtor === undefined && getDirectSocketsCapabilities(env).udp);
   if (hasUdp) {
     return "direct-udp";
-  }
-
-  const wtCtor = webTransportCtor !== undefined ? webTransportCtor : env?.WebTransport;
-  if (webTransportUrl && typeof wtCtor === "function") {
-    return "webtransport";
   }
 
   if (ohttpRelayUrl) {
@@ -1164,26 +1148,22 @@ export class DirectUdpChannel {
 
 /**
  * Clean transport selector wrapping `DirectUdpChannel` when inside an IWA with
- * Direct Sockets `UDPSocket`, automatically falling back to WebTransport (HTTP/3
- * QUIC datagrams) or RFC 9458 OHTTP relay when running in a standard browser tab.
+ * Direct Sockets `UDPSocket`, automatically falling back to RFC 9458 OHTTP
+ * relay when running in a standard browser tab.
  */
 export function createUdpOrFallbackTransport({
   remoteAddress,
   remotePort,
-  webTransportUrl = null,
   ohttpRelayUrl = null,
   ohttpGatewayConfigUrl = "/.well-known/ohttp-gateway",
   fetchImpl = globalThis.fetch,
-  webTransportCtor,
   udpSocketCtor,
   env = globalThis,
   defaultTimeoutMs = DEFAULT_TIMEOUT_MS,
 } = {}) {
   const strategy = selectTransportStrategy({
     env,
-    webTransportUrl,
     ohttpRelayUrl,
-    webTransportCtor,
     udpSocketCtor,
   });
 
@@ -1201,72 +1181,6 @@ export function createUdpOrFallbackTransport({
       sendCell: (payload, opts) => channel.sendCell(payload, opts),
       receiveCell: (opts) => channel.receiveCell(opts),
       close: () => channel.close(),
-    };
-  }
-
-  if (strategy === "webtransport") {
-    const inbox = [];
-    const waiters = [];
-    let txSeq = 0;
-    const wt = new WebTransportClient({
-      url: webTransportUrl,
-      webTransportCtor: webTransportCtor !== undefined ? webTransportCtor : env?.WebTransport,
-      onDatagram: (frame) => {
-        try {
-          const decoded = decodeNoxCell(frame.payload);
-          const nextWaiter = waiters.shift();
-          if (nextWaiter) {
-            nextWaiter.resolve(decoded);
-          } else {
-            inbox.push(decoded);
-          }
-        } catch {
-          // Drop malformed datagrams.
-        }
-      },
-    });
-
-    return {
-      mode: "webtransport-fallback",
-      client: wt,
-      async open() {
-        const mode = await wt.connect();
-        if (mode !== "webtransport") {
-          throw new DirectSocketError(
-            "WEBTRANSPORT_CONNECT_FAILED",
-            `WebTransport fallback failed for ${webTransportUrl}`,
-          );
-        }
-        return this;
-      },
-      async sendCell(payload, { cellType = NOX_CELL_TYPE_DATA, flags = 0, sequence = null } = {}) {
-        const seq = sequence !== null ? sequence >>> 0 : (txSeq = (txSeq + 1) >>> 0);
-        const cell = encodeNoxCell(payload, { cellType, flags, sequence: seq });
-        await wt.sendDatagram(FRAME_STATE_UPDATE, cell);
-        return { bytesSent: NOX_CELL_BYTES, sequence: seq, cellType, mode: "webtransport-fallback" };
-      },
-      async receiveCell({ signal, timeoutMs = defaultTimeoutMs } = {}) {
-        if (inbox.length > 0) return inbox.shift();
-        let entry = null;
-        const waitPromise = new Promise((resolve, reject) => {
-          entry = { resolve, reject };
-          waiters.push(entry);
-        });
-        return raceWithAbortAndTimeout(waitPromise, {
-          signal,
-          timeoutMs,
-          onCancel: () => {
-            const idx = waiters.indexOf(entry);
-            if (idx >= 0) waiters.splice(idx, 1);
-          },
-        });
-      },
-      async close() {
-        while (waiters.length > 0) {
-          waiters.shift().resolve(null);
-        }
-        await wt.close();
-      },
     };
   }
 
@@ -1329,7 +1243,7 @@ export function createUdpOrFallbackTransport({
     async open() {
       throw new DirectSocketError(
         "NO_DATAGRAM_TRANSPORT",
-        "Neither Direct Sockets UDPSocket nor WebTransport/OHTTP fallback is available",
+        "Neither Direct Sockets UDPSocket nor OHTTP fallback is available",
       );
     },
     async sendCell() {
@@ -1340,183 +1254,4 @@ export function createUdpOrFallbackTransport({
     },
     async close() {},
   };
-}
-
-/**
- * Loopback-only `TCPServerSocket` bridge for local IMAP / SMTP / JMAP clients
- * inside Chromium IWAs (`127.0.0.1` / `::1` strictly enforced).
- */
-export class LocalLoopbackBridgeServer {
-  constructor({
-    host = "127.0.0.1",
-    localPort = 0,
-    backlog = 16,
-    protocol = "imap",
-    sendGreeting = false,
-    maxFrameBytes = DEFAULT_MAX_FRAME_BYTES,
-    onConnection = null,
-    onError = null,
-    tcpServerSocketCtor,
-  } = {}) {
-    const normalizedHost = validateHost(host).toLowerCase();
-    if (!ALLOWED_LOOPBACK_HOSTS.has(normalizedHost)) {
-      throw new DirectSocketError(
-        "NON_LOOPBACK_BIND_FORBIDDEN",
-        `LocalLoopbackBridgeServer refuses non-loopback host "${host}"`,
-      );
-    }
-    this.host = normalizedHost;
-    this.requestedPort = validatePort(localPort, { allowZero: true });
-    this.backlog = backlog;
-    this.protocol = String(protocol || "imap").toLowerCase();
-    this.sendGreeting = Boolean(sendGreeting);
-    this.maxFrameBytes = maxFrameBytes;
-    this.onConnection = typeof onConnection === "function" ? onConnection : null;
-    this.onError = typeof onError === "function" ? onError : null;
-    this.tcpServerSocketCtor =
-      tcpServerSocketCtor !== undefined ? tcpServerSocketCtor : globalThis.TCPServerSocket;
-
-    this.server = null;
-    this.acceptReader = null;
-    this.localAddress = null;
-    this.localPort = null;
-    this.running = false;
-    this.activeChannels = new Set();
-    this._acceptLoopPromise = null;
-  }
-
-  get activeConnectionCount() {
-    return this.activeChannels.size;
-  }
-
-  async start({ signal, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
-    if (this.running) return this;
-    if (typeof this.tcpServerSocketCtor !== "function") {
-      throw new DirectSocketError(
-        "DIRECT_SOCKETS_UNAVAILABLE",
-        "TCPServerSocket is unavailable outside an Isolated Web App with direct-sockets-private permission",
-      );
-    }
-
-    const server = new this.tcpServerSocketCtor(this.host, {
-      localPort: this.requestedPort,
-      backlog: this.backlog,
-    });
-    this.server = server;
-
-    try {
-      const info = await raceWithAbortAndTimeout(Promise.resolve(server.opened), {
-        signal,
-        timeoutMs,
-        onCancel: () => {
-          try {
-            server.close?.()?.catch?.(() => {});
-          } catch {
-            // Ignore cancel close error.
-          }
-        },
-      });
-      this.acceptReader = info.readable.getReader();
-      this.localAddress = info.localAddress ?? this.host;
-      this.localPort = info.localPort ?? this.requestedPort;
-      this.running = true;
-      this._acceptLoopPromise = this._runAcceptLoop();
-      return this;
-    } catch (err) {
-      this.server = null;
-      this.running = false;
-      if (err instanceof DirectSocketError) throw err;
-      throw new DirectSocketError(
-        "LOOPBACK_BIND_FAILED",
-        `Failed to bind loopback server on ${this.host}:${this.requestedPort}: ${err?.message || err}`,
-      );
-    }
-  }
-
-  async _runAcceptLoop() {
-    while (this.running && this.acceptReader) {
-      let result;
-      try {
-        result = await this.acceptReader.read();
-      } catch (err) {
-        if (this.running) {
-          this.onError?.(err);
-        }
-        break;
-      }
-
-      if (result.done || !result.value) break;
-      const acceptedSocket = result.value;
-
-      this._handleAcceptedSocket(acceptedSocket).catch((err) => {
-        this.onError?.(err);
-      });
-    }
-  }
-
-  async _handleAcceptedSocket(acceptedSocket) {
-    const channel = await DirectTcpChannel.fromAcceptedSocket(acceptedSocket, {
-      maxFrameBytes: this.maxFrameBytes,
-    });
-    this.activeChannels.add(channel);
-
-    try {
-      if (this.sendGreeting) {
-        const greeting = LOOPBACK_PROTOCOL_GREETINGS[this.protocol];
-        if (greeting) {
-          await channel.write(greeting);
-        }
-      }
-      if (this.onConnection) {
-        await this.onConnection(channel, {
-          protocol: this.protocol,
-          remoteAddress: channel.remoteAddress,
-          remotePort: channel.remotePort,
-          localAddress: this.localAddress,
-          localPort: this.localPort,
-        });
-      }
-    } finally {
-      if (channel.closed) {
-        this.activeChannels.delete(channel);
-      }
-    }
-  }
-
-  async stop() {
-    if (!this.running && !this.server) return;
-    this.running = false;
-
-    const channels = Array.from(this.activeChannels);
-    this.activeChannels.clear();
-    await Promise.allSettled(channels.map((ch) => ch.close()));
-
-    try {
-      await this.acceptReader?.cancel?.();
-    } catch {
-      // Ignore cancel errors.
-    }
-    try {
-      this.acceptReader?.releaseLock?.();
-    } catch {
-      // Ignore lock errors.
-    }
-    try {
-      await this.server?.close?.();
-    } catch {
-      // Ignore close errors.
-    }
-
-    if (this._acceptLoopPromise) {
-      await this._acceptLoopPromise.catch(() => {});
-      this._acceptLoopPromise = null;
-    }
-
-    this.acceptReader = null;
-    this.server = null;
-  }
-
-  async close() {
-    return this.stop();
-  }
 }

@@ -305,6 +305,46 @@ export function discoverOhttpRelayUrl(doc = typeof document !== "undefined" ? do
   return content !== "" ? content : null;
 }
 
+/**
+ * Returns `true` ONLY when `relayUrl` is an `https://` URL on a different
+ * origin from `window.location.origin` (not a same-origin path like `/api/ohttp`).
+ */
+export function isExternalRelay(
+  relayUrl,
+  currentOrigin = typeof window !== "undefined" && window.location?.origin
+    ? window.location.origin
+    : typeof location !== "undefined" && location?.origin
+      ? location.origin
+      : null,
+) {
+  if (typeof relayUrl !== "string") return false;
+  const trimmed = relayUrl.trim();
+  if (!trimmed || trimmed.startsWith("/")) return false;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:") return false;
+  if (!parsed.origin || parsed.origin === "null") return false;
+  if (currentOrigin) {
+    let parsedCurrent = null;
+    try {
+      parsedCurrent = new URL(currentOrigin);
+    } catch {
+      parsedCurrent = null;
+    }
+    const normalizedCurrent = parsedCurrent
+      ? parsedCurrent.origin
+      : String(currentOrigin).trim().replace(/\/+$/, "");
+    if (normalizedCurrent && parsed.origin === normalizedCurrent) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function buildBhttpFetchResponse(bhttpRes) {
   const bodyBytes = bhttpRes.body instanceof Uint8Array ? bhttpRes.body : new Uint8Array(0);
   const headerMap = new Map(
@@ -317,6 +357,9 @@ function buildBhttpFetchResponse(bhttpRes) {
       get(name) {
         return headerMap.get(String(name).toLowerCase()) ?? null;
       },
+    },
+    async arrayBuffer() {
+      return bodyBytes.buffer.slice(bodyBytes.byteOffset, bodyBytes.byteOffset + bodyBytes.byteLength);
     },
     async text() {
       return TEXT_DECODER.decode(bodyBytes);
@@ -375,6 +418,7 @@ const DEFAULT_OHTTP_ALLOWED_PREFIXES = [
   "/api/dropboxes/",
   "/api/p2p-drop/",
   "/api/chat/mls/hidden-buckets",
+  "/api/chat/messages/sealed",
   "/api/edge/unfurl",
   "/api/edge/attestations",
   "/api/attestations/",
@@ -402,20 +446,35 @@ function encodeBodyToBytes(body) {
   if (ArrayBuffer.isView(body)) {
     return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
   }
-  if (typeof body === "string") return textEncoder.encode(body);
-  return textEncoder.encode(String(body));
+  if (typeof body === "string") return TEXT_ENCODER.encode(body);
+  return TEXT_ENCODER.encode(String(body));
 }
 
-export function createOhttpFetch({
-  relayUrl = "/api/ohttp",
-  gatewayConfigUrl = "/.well-known/ohttp-gateway",
-  authority = typeof location !== "undefined" ? location.host : "",
-  fetchImpl = fetch,
-  fallbackDirect = true,
-  frontPadding = true,
-  frontOptions = null,
-  matchRequest = null,
-} = {}) {
+export function createOhttpFetch(options = {}) {
+  const {
+    relayUrl = "/api/ohttp",
+    gatewayConfigUrl = "/.well-known/ohttp-gateway",
+    authority = typeof location !== "undefined" ? location.host : "",
+    fetchImpl = fetch,
+    requireExternalRelay = false,
+    frontPadding = true,
+    frontOptions = null,
+    matchRequest = null,
+  } = options;
+
+  const externalRelayConfigured = isExternalRelay(relayUrl);
+  const hasExplicitFallbackDirect =
+    Object.prototype.hasOwnProperty.call(options, "fallbackDirect") &&
+    options.fallbackDirect !== undefined;
+  // When an explicit external HTTPS relay is configured and the caller did not
+  // explicitly opt into `fallbackDirect`, fail closed instead of silently
+  // downgrading to a direct plaintext fetch.
+  const effectiveFallbackDirect = requireExternalRelay
+    ? false
+    : hasExplicitFallbackDirect
+      ? Boolean(options.fallbackDirect)
+      : !externalRelayConfigured;
+
   let cachedKeyConfigPromise = null;
 
   async function loadKeyConfig() {
@@ -441,7 +500,7 @@ export function createOhttpFetch({
   }
 
   function isOhttpLookup(input, init = {}) {
-    if (!relayUrl) return false;
+    if (!relayUrl && !requireExternalRelay) return false;
     const method = String(init?.method || "GET").toUpperCase();
     if (!["GET", "POST", "PUT", "DELETE"].includes(method)) return false;
     if (typeof matchRequest === "function") {
@@ -454,6 +513,10 @@ export function createOhttpFetch({
   async function ohttpWrappedFetch(input, init = {}) {
     if (!isOhttpLookup(input, init)) {
       return fetchImpl(input, init);
+    }
+
+    if (requireExternalRelay && !externalRelayConfigured) {
+      throw new Error("OHTTP external relay is required but not configured");
     }
 
     const path = normalizePathFromInput(input);
@@ -494,7 +557,7 @@ export function createOhttpFetch({
       const plainResBytes = await decapsulateOhttpResponse(context, encResBytes);
       return buildBhttpFetchResponse(decodeBhttpResponse(plainResBytes));
     } catch (err) {
-      if (fallbackDirect && !init?.signal?.aborted) {
+      if (effectiveFallbackDirect && !init?.signal?.aborted) {
         return fetchImpl(input, init);
       }
       throw err;

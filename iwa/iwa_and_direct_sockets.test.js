@@ -34,8 +34,6 @@ import {
   DirectSocketError,
   DirectTcpChannel,
   DirectUdpChannel,
-  LOOPBACK_PROTOCOL_GREETINGS,
-  LocalLoopbackBridgeServer,
   NOX_CELL_BYTES,
   NOX_CELL_TYPE_COVER,
   NOX_CELL_TYPE_DATA,
@@ -592,16 +590,7 @@ test("IWA origin detection, capabilities, and datagram strategy selection work c
   assert.equal(selectTransportStrategy({ env: iwaEnv }), "direct-udp");
   assert.equal(
     selectTransportStrategy({
-      env: { WebTransport: class {} },
-      webTransportUrl: "https://elektrine.com/wt",
-      ohttpRelayUrl: "https://elektrine.com/api/ohttp",
-    }),
-    "webtransport",
-  );
-  assert.equal(
-    selectTransportStrategy({
       env: {},
-      webTransportUrl: "https://elektrine.com/wt",
       ohttpRelayUrl: "https://elektrine.com/api/ohttp",
     }),
     "ohttp",
@@ -986,54 +975,8 @@ test("DirectUdpChannel frames fixed 1024-byte Nox cells, skips cover traffic, an
   await server.close();
 });
 
-test("createUdpOrFallbackTransport falls back cleanly to WebTransport or OHTTP outside IWA", async () => {
-  // 1. WebTransport fallback
-  const sentDatagrams = [];
-  const incomingQueue = createAsyncQueue();
-
-  class MockWebTransport {
-    constructor(url) {
-      this.url = url;
-      this.ready = Promise.resolve();
-      this.datagrams = {
-        readable: incomingQueue.toReadableStream(),
-        writable: {
-          getWriter() {
-            return {
-              write(frame) {
-                sentDatagrams.push(new Uint8Array(frame));
-                // Echo exact datagram back
-                incomingQueue.push(new Uint8Array(frame));
-                return Promise.resolve();
-              },
-              releaseLock() {},
-            };
-          },
-        },
-      };
-    }
-    close() {
-      incomingQueue.close();
-    }
-  }
-
-  const wtTransport = createUdpOrFallbackTransport({
-    remoteAddress: "nox.elektrine.com",
-    remotePort: 4433,
-    webTransportUrl: "https://elektrine.com/wt",
-    env: {},
-    webTransportCtor: MockWebTransport,
-  });
-  assert.equal(wtTransport.mode, "webtransport-fallback");
-  await wtTransport.open();
-  const wtSent = await wtTransport.sendCell(encoder.encode("fallback-wt-cell"));
-  assert.equal(wtSent.bytesSent, 1024);
-  assert.equal(sentDatagrams.length, 1);
-  const wtRecv = await wtTransport.receiveCell({ timeoutMs: 2000 });
-  assert.equal(decoder.decode(wtRecv.payload), "fallback-wt-cell");
-  await wtTransport.close();
-
-  // 2. OHTTP relay fallback when neither UDPSocket nor WebTransport exists
+test("createUdpOrFallbackTransport falls back cleanly to OHTTP outside IWA", async () => {
+  // OHTTP relay fallback when UDPSocket does not exist
   let receivedRelayBytes = null;
   const mockFetch = async (_url, init) => {
     receivedRelayBytes = new Uint8Array(init.body);
@@ -1052,7 +995,6 @@ test("createUdpOrFallbackTransport falls back cleanly to WebTransport or OHTTP o
     remotePort: 4433,
     ohttpRelayUrl: "https://elektrine.com/api/ohttp",
     env: {},
-    webTransportCtor: null,
     fetchImpl: mockFetch,
   });
   assert.equal(ohttpTransport.mode, "ohttp-fallback");
@@ -1063,90 +1005,4 @@ test("createUdpOrFallbackTransport falls back cleanly to WebTransport or OHTTP o
   const ohttpReply = await ohttpTransport.receiveCell();
   assert.equal(decoder.decode(ohttpReply.payload), "ohttp-cell-reply");
   await ohttpTransport.close();
-});
-
-// ============================================================================
-// 4. LocalLoopbackBridgeServer (`TCPServerSocket` 127.0.0.1 Bridge) Tests
-// ============================================================================
-
-test("LocalLoopbackBridgeServer enforces loopback-only bind and bridges IMAP clients cleanly", async () => {
-  // Non-loopback hosts must be rejected immediately
-  assert.throws(
-    () => new LocalLoopbackBridgeServer({ host: "0.0.0.0", localPort: 1143 }),
-    (err) => err instanceof DirectSocketError && err.code === "NON_LOOPBACK_BIND_FORBIDDEN",
-  );
-  assert.throws(
-    () => new LocalLoopbackBridgeServer({ host: "192.168.1.5", localPort: 1143 }),
-    (err) => err instanceof DirectSocketError && err.code === "NON_LOOPBACK_BIND_FORBIDDEN",
-  );
-
-  const acceptQueue = createAsyncQueue();
-  let serverClosed = false;
-
-  class MockTcpServerSocket {
-    constructor(host, opts) {
-      assert.equal(host, "127.0.0.1");
-      this.opened = Promise.resolve({
-        readable: acceptQueue.toReadableStream(),
-        localAddress: host,
-        localPort: opts.localPort || 11430,
-      });
-    }
-    close() {
-      serverClosed = true;
-      acceptQueue.close();
-      return Promise.resolve();
-    }
-  }
-
-  let handledCmd = null;
-  const bridge = new LocalLoopbackBridgeServer({
-    host: "127.0.0.1",
-    localPort: 0,
-    protocol: "imap",
-    sendGreeting: true,
-    tcpServerSocketCtor: MockTcpServerSocket,
-    onConnection: async (ch) => {
-      const cmdBytes = await ch.readChunk({ timeoutMs: 2000 });
-      handledCmd = decoder.decode(cmdBytes);
-      await ch.write("A001 OK CAPABILITY completed\r\n");
-    },
-  });
-
-  await bridge.start();
-  assert.equal(bridge.running, true);
-  assert.equal(bridge.localAddress, "127.0.0.1");
-  assert.equal(bridge.localPort, 11430);
-
-  // Inject a connected loopback mail client
-  const pair = createMockTcpPair({
-    remoteAddress: "127.0.0.1",
-    remotePort: 11430,
-    localAddress: "127.0.0.1",
-    localPort: 59001,
-  });
-  acceptQueue.push(pair.serverSocket);
-
-  const mailClient = new DirectTcpChannel("127.0.0.1", 11430, {
-    tcpSocketCtor: class {
-      constructor() {
-        return pair.clientSocket;
-      }
-    },
-  });
-  await mailClient.open();
-
-  const greeting = decoder.decode(await mailClient.readChunk({ timeoutMs: 2000 }));
-  assert.equal(greeting, LOOPBACK_PROTOCOL_GREETINGS.imap);
-
-  await mailClient.write("A001 CAPABILITY\r\n");
-  const resp = decoder.decode(await mailClient.readChunk({ timeoutMs: 2000 }));
-  assert.equal(resp, "A001 OK CAPABILITY completed\r\n");
-  assert.equal(handledCmd, "A001 CAPABILITY\r\n");
-
-  await bridge.stop();
-  assert.equal(bridge.running, false);
-  assert.equal(bridge.activeConnectionCount, 0);
-  assert.equal(serverClosed, true);
-  await mailClient.close();
 });

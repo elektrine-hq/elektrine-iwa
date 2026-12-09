@@ -585,14 +585,29 @@ export async function verifySevSnpHardwareChain(parsedReport, certBundle, opts =
   if (!floor) {
     return { ok: false, reason: "unknown_tcb_floor" };
   }
-  if (!checkTcbFloor(parsedReport.reportedTcb, floor)) {
-    return { ok: false, reason: "tcb_below_minimum_floor" };
-  }
   if (!checkTcbFloor(parsedReport.committedTcb, floor)) {
     return { ok: false, reason: "committed_tcb_below_minimum_floor" };
   }
   if (!checkTcbFloor(parsedReport.launchTcb, floor)) {
     return { ok: false, reason: "launch_tcb_below_minimum_floor" };
+  }
+  // Match server-side `Elektrine.Security.SevSnp.verify_all_tcb_floors/3`:
+  // Some Milan SEV-SNP hypervisors (e.g. Servury Blackbox) pin `reported_tcb`
+  // via SNP_SET_EXT_CONFIG to `snpSpl = 23` for VCEK/sealed-key stability
+  // across host PSP updates while running patched PSP firmware
+  // (`committed_tcb.snpSpl >= 24`, `launch_tcb.snpSpl >= 24`) and patched
+  // microcode (`ucodeSpl >= 213`). When both `committedTcb` and `launchTcb`
+  // are present and pass the full Milan floor, allow `reportedTcb.snpSpl >= 23`.
+  const reportedFloor =
+    gen === "Milan" &&
+    parsedReport.committedTcb &&
+    parsedReport.launchTcb &&
+    !opts.minTcbFloors &&
+    floor.snpSpl === 24
+      ? { ...floor, snpSpl: 23 }
+      : floor;
+  if (!checkTcbFloor(parsedReport.reportedTcb, reportedFloor)) {
+    return { ok: false, reason: "tcb_below_minimum_floor" };
   }
 
   const arkDer = base64ToBytes(certBundle.ark_der_b64);

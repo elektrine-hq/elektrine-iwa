@@ -43,7 +43,8 @@ const BLOCKED_SCRIPT_EXECUTION_ERROR =
 const BLOCKED_IWA_SCRIPT_URL_ERROR =
   "Dynamic script URLs are blocked by Elektrine IWA Trusted Types policy"
 
-const URL_ATTR_NAMES = new Set(["href", "src", "action", "formaction", "xlink:href"])
+const URL_ATTR_NAMES = new Set(["href", "src", "action", "formaction", "xlink:href", "data"])
+const SMIL_ANIMATION_ATTRS = new Set(["to", "from", "values", "by"])
 const SVELTE_REPLAY_ATTRS = new Set(["onload", "onerror"])
 const SVELTE_REPLAY_VALUE = "this.__e=event"
 const INLINE_EVENT_ATTR_RE = /^on[a-z]+$/
@@ -55,6 +56,7 @@ const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
 const SCHEME_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/
 const RELATIVE_PLACEHOLDER_ORIGIN = "https://elektrine.invalid"
 const MAX_SANITIZE_PASSES = 6
+const MAX_SRCDOC_DEPTH = 4
 
 const state = {
   initialized: false,
@@ -78,28 +80,45 @@ const state = {
   dispatchTarget: null
 }
 
-function decodeHtmlEntitiesForCheck(value) {
-  return String(value)
-    .replace(/&#x([0-9a-f]+);?/gi, (_match, hex) => {
-      const code = Number.parseInt(hex, 16)
-      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
-        ? String.fromCodePoint(code)
-        : ""
-    })
-    .replace(/&#([0-9]+);?/g, (_match, dec) => {
-      const code = Number.parseInt(dec, 10)
-      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
-        ? String.fromCodePoint(code)
-        : ""
-    })
-    .replace(/&colon;?/gi, ":")
-    .replace(/&tab;?/gi, "\t")
-    .replace(/&newline;?/gi, "\n")
-    .replace(/&amp;?/gi, "&")
-    .replace(/&lt;?/gi, "<")
-    .replace(/&gt;?/gi, ">")
-    .replace(/&quot;?/gi, '"')
-    .replace(/&apos;?/gi, "'")
+const NAMED_ENTITY_MAP = {
+  colon: ":",
+  tab: "\t",
+  newline: "\n",
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'"
+}
+
+function decodeHtmlEntitiesOnce(value) {
+  return String(value).replace(
+    /&(?:#x([0-9a-f]+);?|#([0-9]+);?|(colon|tab|newline|amp|lt|gt|quot|apos);?)/gi,
+    (match, hex, dec, named) => {
+      if (hex !== undefined) {
+        const code = Number.parseInt(hex, 16)
+        return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : ""
+      }
+      if (dec !== undefined) {
+        const code = Number.parseInt(dec, 10)
+        return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : ""
+      }
+      if (named !== undefined) {
+        return NAMED_ENTITY_MAP[named.toLowerCase()] ?? match
+      }
+      return match
+    }
+  )
+}
+
+function isSmilAnimationTag(lowerTagName) {
+  const colonIdx = lowerTagName.lastIndexOf(":")
+  const localName = colonIdx === -1 ? lowerTagName : lowerTagName.slice(colonIdx + 1)
+  return localName === "set" || localName.startsWith("animate")
 }
 
 function escapeAttrValue(value) {
@@ -112,12 +131,14 @@ function escapeAttrValue(value) {
 
 function isDangerousUrlValue(rawValue) {
   if (!rawValue) return false
-  const decoded = decodeHtmlEntitiesForCheck(rawValue)
+  const decoded = decodeHtmlEntitiesOnce(rawValue)
   const normalized = decoded.replace(/[\u0000-\u0020\u007f]+/g, "").toLowerCase()
   return (
     normalized.startsWith("javascript:") ||
     normalized.startsWith("vbscript:") ||
-    normalized.startsWith("data:text/html")
+    normalized.startsWith("data:text/html") ||
+    normalized.startsWith("data:image/svg+xml") ||
+    normalized.startsWith("data:application/xhtml+xml")
   )
 }
 
@@ -331,8 +352,17 @@ function sanitizeHtmlSinglePass(html, depth) {
         continue
       }
 
-      if (hasValue && lowerAttr === "srcdoc" && depth === 0) {
-        const decodedDoc = decodeHtmlEntitiesForCheck(rawValue)
+      if (isSmilAnimationTag(lowerTagName) && SMIL_ANIMATION_ATTRS.has(lowerAttr)) {
+        modified = true
+        continue
+      }
+
+      if (lowerAttr === "srcdoc") {
+        if (!hasValue || depth >= MAX_SRCDOC_DEPTH) {
+          modified = true
+          continue
+        }
+        const decodedDoc = decodeHtmlEntitiesOnce(rawValue)
         const sanitizedDoc = sanitizeTrustedHtmlInternal(decodedDoc, depth + 1)
         if (sanitizedDoc !== decodedDoc) {
           modified = true
