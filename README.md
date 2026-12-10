@@ -39,13 +39,14 @@ ELEKTRINE_IWA_SIGNING_KEY=/path/to/ed25519.pem npm run build
 
 ## Verify an official download
 
-Download `elektrine.swbn` and the Elektrine Ed25519 release public key from
-`https://elektrine.com/iwa`, then run:
+Download `elektrine.swbn` and verify it offline against Elektrine's pinned
+offline Ed25519 release public key (`JjJS/1LA41G/DAdQ7gpK64WeK1IZC6yhKPu3P+0kQZk=`,
+matching `apps/elektrine/priv/security/signing_keys.json` and `nerve-extension` —
+do not rely on fetching `release-key.pub` from the same server as the bundle):
 
 ```sh
 curl -fsSLO https://elektrine.com/iwa/elektrine.swbn
-curl -fsSLO https://elektrine.com/iwa/release-key.pub
-node scripts/build_iwa.mjs --verify elektrine.swbn --pubkey release-key.pub
+node scripts/build_iwa.mjs --verify elektrine.swbn --pubkey JjJS/1LA41G/DAdQ7gpK64WeK1IZC6yhKPu3P+0kQZk=
 ```
 
 ## Install in Chromium

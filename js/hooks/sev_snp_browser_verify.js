@@ -38,6 +38,7 @@ const POLICY_DEBUG_BIT = 1n << 19n;
 export const PINNED_AMD_ARK_FINGERPRINTS = Object.freeze({
   Milan: "69d063b45344d26a2e94e1f4210de49ef555308287d4c174445c95639a540bcd",
   Genoa: "4c6598d19c18719c5dfd4a7d335f674e5bfe1d8f800cea2cf270c10d103db2f1",
+  Turin: "1f084161a44bb6d93778a904877d4819cafa5d05ef4193b2ded9dd9c73dd3f6a",
 });
 
 // CVE-2024-56161 safe minimum TCB SPL floors per AMD SEV-SNP generation.

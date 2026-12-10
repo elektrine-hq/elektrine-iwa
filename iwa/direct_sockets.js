@@ -6,6 +6,9 @@
  * - `UDPSocket` (`DirectUdpChannel` with fixed 1024-byte Nox/WireGuard cells + OHTTP fallback)
  */
 
+import { x25519 } from "@noble/curves/ed25519.js";
+import { hkdf } from "@noble/hashes/hkdf.js";
+import { sha256 } from "@noble/hashes/sha2.js";
 import {
   bytesEqual,
   bytesToHex,
@@ -33,9 +36,12 @@ export const RA_TLS_PROTOCOL_VERSION = 0x01;
 export const RA_TLS_RECORD_CLIENT_HELLO = 0x01;
 export const RA_TLS_RECORD_ATTESTATION = 0x02;
 export const RA_TLS_RECORD_CLIENT_ACK = 0x03;
+export const RA_TLS_RECORD_APP_DATA = 0x04;
 export const RA_TLS_RECORD_ALERT = 0x15;
 
 const RA_TLS_BINDING_DOMAIN = utf8Bytes("elektrine-ra-tls-v1\0");
+const RA_TLS_KDF_INFO = utf8Bytes("elektrine-ra-tls-v1-traffic-keys");
+const MAX_RA_TLS_SEQ = 0x000f_ffff_ffff_ffffn;
 const BASE32_BUNDLE_ID_RE = /^[a-z2-7]{56}$/;
 const HEX_MEASUREMENT_RE = /^[0-9a-f]{96}$/i;
 
@@ -250,35 +256,45 @@ export function selectTransportStrategy({
 
 /**
  * Computes the 64-byte RA-TLS `report_data` cryptographic binding:
- * `SHA-512("elektrine-ra-tls-v1\0" || clientNonce || peerBindingBytes)`.
+ * `SHA-512("elektrine-ra-tls-v1\0" || clientNonce || peerBindingBytes || clientEphemeralPub)`.
  */
 export async function computeRaTlsReportData(
   clientNonce,
   peerBindingBytes = new Uint8Array(0),
+  clientEphemeralPub = new Uint8Array(0),
 ) {
   const nonce = toUint8Array(clientNonce);
   if (nonce.byteLength !== 32) {
     throw new DirectSocketError("INVALID_NONCE", "RA-TLS client nonce must be 32 bytes");
   }
   const binding = toUint8Array(peerBindingBytes);
-  return sha512Bytes(concatUint8(RA_TLS_BINDING_DOMAIN, nonce, binding));
+  const clientPub = toUint8Array(clientEphemeralPub);
+  return sha512Bytes(concatUint8(RA_TLS_BINDING_DOMAIN, nonce, binding, clientPub));
 }
 
-export function encodeClientHelloRecord(clientNonce) {
+export function encodeClientHelloRecord(clientNonce, clientEphemeralPub) {
   const nonce = toUint8Array(clientNonce);
   if (nonce.byteLength !== 32) {
     throw new DirectSocketError("INVALID_NONCE", "ClientHello nonce must be exactly 32 bytes");
   }
+  const pub = toUint8Array(clientEphemeralPub);
+  if (pub.byteLength !== 32) {
+    throw new DirectSocketError(
+      "INVALID_EPHEMERAL_KEY",
+      "ClientHello ephemeral X25519 public key must be exactly 32 bytes",
+    );
+  }
   return concatUint8(
     new Uint8Array([RA_TLS_RECORD_CLIENT_HELLO, RA_TLS_PROTOCOL_VERSION]),
     nonce,
+    pub,
   );
 }
 
 export function decodeClientHelloRecord(frameBytes) {
   const bytes = toUint8Array(frameBytes);
   if (
-    bytes.byteLength !== 34 ||
+    bytes.byteLength !== 66 ||
     bytes[0] !== RA_TLS_RECORD_CLIENT_HELLO ||
     bytes[1] !== RA_TLS_PROTOCOL_VERSION
   ) {
@@ -287,6 +303,166 @@ export function decodeClientHelloRecord(frameBytes) {
   return {
     version: bytes[1],
     clientNonce: bytes.slice(2, 34),
+    clientEphemeralPub: bytes.slice(34, 66),
+  };
+}
+
+function isAllZeroBytes(bytes) {
+  let acc = 0;
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    acc |= bytes[i];
+  }
+  return acc === 0;
+}
+
+function deriveRecordNonce(baseIv, seq) {
+  const nonce = new Uint8Array(baseIv);
+  const view = new DataView(nonce.buffer, nonce.byteOffset, 12);
+  const hi = Number((seq >> 32n) & 0xffff_ffffn);
+  const lo = Number(seq & 0xffff_ffffn);
+  view.setUint32(4, view.getUint32(4, false) ^ hi, false);
+  view.setUint32(8, view.getUint32(8, false) ^ lo, false);
+  return nonce;
+}
+
+function buildRecordAad(seq) {
+  const aad = new Uint8Array(10);
+  aad[0] = RA_TLS_RECORD_APP_DATA;
+  aad[1] = RA_TLS_PROTOCOL_VERSION;
+  const view = new DataView(aad.buffer);
+  view.setBigUint64(2, seq, false);
+  return aad;
+}
+
+/**
+ * Derives directional AES-256-GCM traffic keys + base IVs from ephemeral
+ * X25519 ECDH bound to `(clientNonce, clientPublicKey, serverPublicKey)`.
+ */
+export async function deriveRaTlsSessionKeys({
+  localSecretKey,
+  remotePublicKey,
+  clientNonce,
+  clientPublicKey,
+  serverPublicKey,
+  role = "client",
+}) {
+  const sk = toUint8Array(localSecretKey);
+  const remotePk = toUint8Array(remotePublicKey);
+  const nonce = toUint8Array(clientNonce);
+  const clientPk = toUint8Array(clientPublicKey);
+  const serverPk = toUint8Array(serverPublicKey);
+  if (
+    sk.byteLength !== 32 ||
+    remotePk.byteLength !== 32 ||
+    nonce.byteLength !== 32 ||
+    clientPk.byteLength !== 32 ||
+    serverPk.byteLength !== 32
+  ) {
+    throw new AttestationError("INVALID_KEY_EXCHANGE", "RA-TLS X25519 parameters must be 32 bytes");
+  }
+  if (isAllZeroBytes(remotePk)) {
+    throw new AttestationError("INVALID_PEER_EPHEMERAL_KEY", "Peer X25519 public key is all zeros");
+  }
+
+  const sharedSecret = x25519.getSharedSecret(sk, remotePk);
+  if (isAllZeroBytes(sharedSecret)) {
+    throw new AttestationError("INVALID_PEER_EPHEMERAL_KEY", "Low-order X25519 shared secret rejected");
+  }
+
+  const salt = sha256(concatUint8(nonce, clientPk, serverPk));
+  const keyMaterial = hkdf(sha256, sharedSecret, salt, RA_TLS_KDF_INFO, 88);
+  sharedSecret.fill(0);
+
+  const c2sKeyRaw = keyMaterial.slice(0, 32);
+  const s2cKeyRaw = keyMaterial.slice(32, 64);
+  const c2sIv = keyMaterial.slice(64, 76);
+  const s2cIv = keyMaterial.slice(76, 88);
+  keyMaterial.fill(0);
+
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) {
+    c2sKeyRaw.fill(0);
+    s2cKeyRaw.fill(0);
+    throw new DirectSocketError("WEBCRYPTO_UNAVAILABLE", "WebCrypto SubtleCrypto required for RA-TLS");
+  }
+
+  const txRaw = role === "server" ? s2cKeyRaw : c2sKeyRaw;
+  const rxRaw = role === "server" ? c2sKeyRaw : s2cKeyRaw;
+  const txIv = role === "server" ? s2cIv : c2sIv;
+  const rxIv = role === "server" ? c2sIv : s2cIv;
+
+  const [txKey, rxKey] = await Promise.all([
+    subtle.importKey("raw", txRaw, { name: "AES-GCM" }, false, ["encrypt"]),
+    subtle.importKey("raw", rxRaw, { name: "AES-GCM" }, false, ["decrypt"]),
+  ]);
+  c2sKeyRaw.fill(0);
+  s2cKeyRaw.fill(0);
+
+  return { txKey, rxKey, txIv, rxIv };
+}
+
+/**
+ * Wraps an already-attested `DirectTcpChannel` record layer with authenticated
+ * AES-256-GCM transport encryption (X25519 + HKDF-SHA256) using monotonic
+ * sequence numbers and explicit AAD binding.
+ */
+export function createRaTlsRecordCipher({ txKey, rxKey, txIv, rxIv }) {
+  let txSeq = 0n;
+  let rxSeq = 0n;
+
+  return {
+    async sealRecord(plaintext) {
+      if (txSeq >= MAX_RA_TLS_SEQ) {
+        throw new DirectSocketError("RA_TLS_SEQ_EXHAUSTED", "RA-TLS transmit sequence limit reached");
+      }
+      const seq = txSeq;
+      txSeq += 1n;
+      const bytes = toUint8Array(plaintext);
+      const iv = deriveRecordNonce(txIv, seq);
+      const aad = buildRecordAad(seq);
+      const ct = new Uint8Array(
+        await globalThis.crypto.subtle.encrypt(
+          { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 },
+          txKey,
+          bytes,
+        ),
+      );
+      return concatUint8(aad, ct);
+    },
+
+    async openRecord(wireFrame) {
+      const frame = toUint8Array(wireFrame);
+      if (frame.byteLength < 10 + 16) {
+        throw new DirectSocketError("RA_TLS_RECORD_TRUNCATED", "Encrypted RA-TLS record is truncated");
+      }
+      if (frame[0] !== RA_TLS_RECORD_APP_DATA || frame[1] !== RA_TLS_PROTOCOL_VERSION) {
+        throw new DirectSocketError("RA_TLS_INVALID_RECORD", "Unexpected RA-TLS encrypted record header");
+      }
+      const view = new DataView(frame.buffer, frame.byteOffset, 10);
+      const wireSeq = view.getBigUint64(2, false);
+      if (wireSeq !== rxSeq) {
+        throw new DirectSocketError(
+          "RA_TLS_SEQUENCE_MISMATCH",
+          `RA-TLS record sequence mismatch (expected ${rxSeq}, got ${wireSeq})`,
+        );
+      }
+      const iv = deriveRecordNonce(rxIv, rxSeq);
+      const aad = frame.subarray(0, 10);
+      const ciphertext = frame.subarray(10);
+      try {
+        const plain = new Uint8Array(
+          await globalThis.crypto.subtle.decrypt(
+            { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 },
+            rxKey,
+            ciphertext,
+          ),
+        );
+        rxSeq += 1n;
+        return plain;
+      } catch {
+        throw new DirectSocketError("RA_TLS_DECRYPT_FAILED", "RA-TLS AES-256-GCM authentication failed");
+      }
+    },
   };
 }
 
@@ -771,6 +947,9 @@ export async function openAttestedTcpChannel({
     throw new AttestationError("INVALID_NONCE", "challengeBytes must be exactly 32 bytes");
   }
 
+  const clientEphemeralSk = fillRandomBytes(new Uint8Array(32));
+  const clientEphemeralPub = x25519.getPublicKey(clientEphemeralSk);
+
   const channel = new DirectTcpChannel(host, port, {
     socketOptions,
     maxFrameBytes,
@@ -796,8 +975,11 @@ export async function openAttestedTcpChannel({
   await channel.open({ signal, timeoutMs });
 
   try {
-    // 1. Send ClientHello with fresh 32-byte attestation challenge nonce.
-    await channel.writeFrame(encodeClientHelloRecord(clientNonce), { signal, timeoutMs });
+    // 1. Send ClientHello with fresh 32-byte attestation challenge nonce + ephemeral X25519 pubkey.
+    await channel.writeFrame(encodeClientHelloRecord(clientNonce, clientEphemeralPub), {
+      signal,
+      timeoutMs,
+    });
 
     // 2. Receive peer RA-TLS attestation record.
     const rawRecord = await channel.readFrame({ signal, timeoutMs });
@@ -817,28 +999,43 @@ export async function openAttestedTcpChannel({
       await failClosed("INVALID_SNP_REPORT", parsedReport.reason);
     }
 
-    // 4. Verify fresh nonce / channel binding in 64-byte report_data.
-    const peerBindingBytes =
-      typeof envelope.peer_binding_b64 === "string"
-        ? Uint8Array.from(atob(envelope.peer_binding_b64), (c) => c.charCodeAt(0))
-        : typeof envelope.peerBindingHex === "string" &&
-            /^[0-9a-f]*$/i.test(envelope.peerBindingHex) &&
-            envelope.peerBindingHex.length % 2 === 0
-          ? Uint8Array.from(
-              envelope.peerBindingHex.match(/.{2}/g)?.map((h) => parseInt(h, 16)) || [],
-            )
-          : new Uint8Array(0);
+    // 4. Require peer's 32-byte ephemeral X25519 public key and verify fresh nonce +
+    //    both ephemeral keys are bound in 64-byte SEV-SNP report_data.
+    const rawPeerPubB64 = envelope.peer_x25519_pub_b64 || envelope.peer_binding_b64 || null;
+    let peerEphemeralPub = null;
+    if (typeof rawPeerPubB64 === "string" && rawPeerPubB64.trim().length > 0) {
+      try {
+        peerEphemeralPub = Uint8Array.from(atob(rawPeerPubB64.trim()), (c) => c.charCodeAt(0));
+      } catch {
+        peerEphemeralPub = null;
+      }
+    } else if (
+      typeof envelope.peerBindingHex === "string" &&
+      /^[0-9a-f]{64}$/i.test(envelope.peerBindingHex)
+    ) {
+      peerEphemeralPub = Uint8Array.from(
+        envelope.peerBindingHex.match(/.{2}/g).map((h) => parseInt(h, 16)),
+      );
+    }
+    if (!peerEphemeralPub || peerEphemeralPub.byteLength !== 32 || isAllZeroBytes(peerEphemeralPub)) {
+      await failClosed(
+        "MISSING_PEER_EPHEMERAL_KEY",
+        "Peer attestation record must include a valid 32-byte ephemeral X25519 public key for transport encryption",
+        { measurementHex: parsedReport.measurementHex },
+      );
+    }
 
-    const expectedSha512Binding = await computeRaTlsReportData(clientNonce, peerBindingBytes);
-    const matchesSha512Binding = bytesEqual(parsedReport.reportData, expectedSha512Binding);
-    const matchesRawNoncePrefix =
-      peerBindingBytes.byteLength === 0 &&
-      bytesEqual(parsedReport.reportData.subarray(0, 32), clientNonce);
-
-    if (!matchesSha512Binding && !matchesRawNoncePrefix) {
-      await failClosed("REPORT_DATA_BINDING_MISMATCH", "SNP report_data does not bind client nonce", {
-        measurementHex: parsedReport.measurementHex,
-      });
+    const expectedSha512Binding = await computeRaTlsReportData(
+      clientNonce,
+      peerEphemeralPub,
+      clientEphemeralPub,
+    );
+    if (!bytesEqual(parsedReport.reportData, expectedSha512Binding)) {
+      await failClosed(
+        "REPORT_DATA_BINDING_MISMATCH",
+        "SNP report_data does not bind client nonce and ephemeral X25519 keys",
+        { measurementHex: parsedReport.measurementHex },
+      );
     }
 
     // 5. Verify 48-byte launch measurement against pinned UKI measurement set.
@@ -875,7 +1072,9 @@ export async function openAttestedTcpChannel({
         report: parsedReport,
         envelope,
         clientNonce,
-        peerBindingBytes,
+        clientEphemeralPub,
+        peerBindingBytes: peerEphemeralPub,
+        peerEphemeralPub,
         host: channel.host,
         port: channel.port,
         expectedMeasurements: expectedSet,
@@ -903,20 +1102,89 @@ export async function openAttestedTcpChannel({
       );
     }
 
-    // 7. Send ClientAck only after all cryptographic attestation checks pass.
+    // 7. Derive forward-secret X25519 + HKDF-SHA256 + AES-256-GCM transport keys
+    //    and send ClientAck only after all cryptographic attestation checks pass.
+    const sessionKeys = await deriveRaTlsSessionKeys({
+      localSecretKey: clientEphemeralSk,
+      remotePublicKey: peerEphemeralPub,
+      clientNonce,
+      clientPublicKey: clientEphemeralPub,
+      serverPublicKey: peerEphemeralPub,
+      role: "client",
+    });
+    const recordCipher = createRaTlsRecordCipher(sessionKeys);
+
     await channel.writeFrame(
       new Uint8Array([RA_TLS_RECORD_CLIENT_ACK, RA_TLS_PROTOCOL_VERSION, 0x00]),
       { signal, timeoutMs },
     );
 
+    // Replace raw transport methods with authenticated AES-256-GCM record framing
+    // and refuse raw unencrypted writes/reads on the attested channel.
+    const rawWriteFrame = channel.writeFrame.bind(channel);
+    const rawReadExact = channel.readExact.bind(channel);
+
+    channel.writeFrame = async (payload, opts = {}) => {
+      const encryptedRecord = await recordCipher.sealRecord(payload);
+      return rawWriteFrame(encryptedRecord, opts);
+    };
+    channel.readFrame = async ({
+      maxBytes = channel.maxFrameBytes,
+      signal: readSignal,
+      timeoutMs: readTimeoutMs = channel.defaultTimeoutMs,
+    } = {}) => {
+      channel._ensureOpen();
+      const limit = Math.min(Math.max(1, Math.trunc(maxBytes)), channel.maxFrameBytes);
+      const deadline =
+        typeof readTimeoutMs === "number" && Number.isFinite(readTimeoutMs) && readTimeoutMs > 0
+          ? Date.now() + readTimeoutMs
+          : null;
+      const header = await rawReadExact(4, { signal: readSignal, timeoutMs: readTimeoutMs });
+      const length = new DataView(header.buffer, header.byteOffset, 4).getUint32(0, false);
+      if (length > limit) {
+        throw new DirectSocketError(
+          "FRAME_TOO_LARGE",
+          `Inbound frame length (${length}B) exceeds bounded limit (${limit}B)`,
+        );
+      }
+      const remainingMs = deadline !== null ? Math.max(1, deadline - Date.now()) : readTimeoutMs;
+      const encryptedRecord = await rawReadExact(length, {
+        signal: readSignal,
+        timeoutMs: remainingMs,
+      });
+      return recordCipher.openRecord(encryptedRecord);
+    };
+    channel.write = async () => {
+      throw new DirectSocketError(
+        "PLAINTEXT_FORBIDDEN_ON_ATTESTED_CHANNEL",
+        "Raw plaintext write() is forbidden on an RA-TLS attested channel; use writeFrame()",
+      );
+    };
+    channel.readChunk = async () => {
+      throw new DirectSocketError(
+        "PLAINTEXT_FORBIDDEN_ON_ATTESTED_CHANNEL",
+        "Raw plaintext readChunk() is forbidden on an RA-TLS attested channel; use readFrame()",
+      );
+    };
+    channel.readExact = async () => {
+      throw new DirectSocketError(
+        "PLAINTEXT_FORBIDDEN_ON_ATTESTED_CHANNEL",
+        "Raw plaintext readExact() is forbidden on an RA-TLS attested channel; use readFrame()",
+      );
+    };
+    channel.isEncrypted = true;
+
     channel.attestation = Object.freeze({
       verified: true,
+      encrypted: true,
+      cipherSuite: "X25519-HKDF-SHA256-AES-256-GCM",
       measurementHex: parsedReport.measurementHex,
       reportVersion: parsedReport.version,
       reportedTcb: Object.freeze({ ...parsedReport.reportedTcb }),
       generation,
       clientNonceHex: bytesToHex(clientNonce),
-      peerBindingHex: bytesToHex(peerBindingBytes),
+      clientEphemeralPubHex: bytesToHex(clientEphemeralPub),
+      peerBindingHex: bytesToHex(peerEphemeralPub),
       verifierDetails,
       verifiedAt: Date.now(),
     });
@@ -927,6 +1195,8 @@ export async function openAttestedTcpChannel({
       await channel.close();
     }
     throw err;
+  } finally {
+    clientEphemeralSk.fill(0);
   }
 }
 

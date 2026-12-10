@@ -895,6 +895,11 @@ export function verifySignedWebBundleSwbn(swbnBytesInput, expectedPublicKeyRaw32
     return { ok: false, reason: `invalid_web_bundle: ${err.message}` };
   }
 
+  // Chromium's IWA validator requires that Signed Web Bundles omit the `primary` section.
+  if (parsedWbn.primaryUrl !== null) {
+    return { ok: false, reason: "unexpected_primary_url" };
+  }
+
   // Re-encode canonical Integrity Block v2 header (empty stack) and verify every signature entry
   const integrityBlockHeaderBytes = cborEncode([
     INTEGRITY_BLOCK_MAGIC,
@@ -1172,7 +1177,9 @@ export function buildIwaBundle({ outDir = null, requireKey = false } = {}) {
     }
   }
 
-  const wbnBytes = buildWebBundleWbn(entries, { primaryUrl: "/" });
+  // Isolated Web Apps MUST NOT include a `primary` section in the WBN header;
+  // Chromium's IWA metadata validator rejects bundles with a primaryURL present.
+  const wbnBytes = buildWebBundleWbn(entries);
   const swbnBytes = signWebBundleSwbn(wbnBytes, { privateKeyPem, publicKeyRaw32 });
 
   // 5. Cryptographically self-verify the emitted .swbn before writing outputs

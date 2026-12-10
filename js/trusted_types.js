@@ -46,17 +46,36 @@ const BLOCKED_IWA_SCRIPT_URL_ERROR =
 const URL_ATTR_NAMES = new Set(["href", "src", "action", "formaction", "xlink:href", "data"])
 const SMIL_ANIMATION_ATTRS = new Set(["to", "from", "values", "by"])
 const SVELTE_REPLAY_ATTRS = new Set(["onload", "onerror"])
+const SVELTE_REPLAY_SAFE_TAGS = new Set([
+  "img",
+  "link",
+  "audio",
+  "video",
+  "source",
+  "track",
+  "picture"
+])
 const SVELTE_REPLAY_VALUE = "this.__e=event"
+const STRIPPED_BLOCK_TAGS = new Set(["script", "object", "xmp", "noembed", "noframes"])
+const STRIPPED_VOID_TAGS = new Set(["embed", "base"])
+const RAWTEXT_RCDATA_TAGS = new Set(["style", "textarea", "title", "noscript", "iframe"])
+const ALL_STRIPPED_TAGS = new Set([...STRIPPED_BLOCK_TAGS, ...STRIPPED_VOID_TAGS])
 const INLINE_EVENT_ATTR_RE = /^on[a-z]+$/
 const SCRIPT_BLOCK_RE = /<script\b[^>]*>[\s\S]*?<\/script\s*>/gi
-const STRAY_SCRIPT_OPEN_RE = /<script\b[^>]*>/gi
-const STRAY_SCRIPT_UNCLOSED_RE = /<script\b[^>]*$/gi
-const STRAY_SCRIPT_CLOSE_RE = /<\/script\s*>/gi
+const DANGEROUS_BLOCK_RE = /<(script|object|xmp|noembed|noframes)\b[^>]*>[\s\S]*?<\/\1\s*>/gi
+const DANGEROUS_VOID_RE = /<(?:embed|base)\b[^>]*>/gi
+const STRAY_DANGEROUS_OPEN_RE = /<(?:script|object|embed|base|xmp|noembed|noframes)\b[^>]*>/gi
+const STRAY_DANGEROUS_UNCLOSED_RE = /<(?:script|object|embed|base|xmp|noembed|noframes)\b[^>]*$/gi
+const STRAY_DANGEROUS_CLOSE_RE = /<\/(?:script|object|embed|base|xmp|noembed|noframes)\s*>/gi
+const UNSAFE_HTML_COMMENT_RE =
+  /<!-->|<!--->|<!--(?:(?!-->)[\s\S])*?--!>|<!--(?:(?!-->)[\s\S])*?[<>](?:(?!-->)[\s\S])*?-->/g
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
 const SCHEME_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/
 const RELATIVE_PLACEHOLDER_ORIGIN = "https://elektrine.invalid"
 const MAX_SANITIZE_PASSES = 6
 const MAX_SRCDOC_DEPTH = 4
+
+const allowedBlobScriptUrls = new Set()
 
 const state = {
   initialized: false,
@@ -88,31 +107,101 @@ const NAMED_ENTITY_MAP = {
   lt: "<",
   gt: ">",
   quot: '"',
-  apos: "'"
+  apos: "'",
+  equals: "=",
+  sol: "/",
+  bsol: "\\",
+  plus: "+",
+  semi: ";",
+  lpar: "(",
+  rpar: ")",
+  num: "#",
+  percnt: "%",
+  excl: "!",
+  quest: "?",
+  commat: "@",
+  period: ".",
+  comma: ",",
+  hyphen: "-",
+  dash: "-",
+  lowbar: "_",
+  ast: "*",
+  dollar: "$",
+  grave: "`",
+  tilde: "~",
+  lcub: "{",
+  rcub: "}",
+  lsqb: "[",
+  rsqb: "]",
+  hat: "^",
+  vert: "|",
+  nbsp: " "
 }
 
+const NAMED_ENTITY_RE = new RegExp(
+  `&(?:#x([0-9a-f]+);?|#([0-9]+);?|(${Object.keys(NAMED_ENTITY_MAP).join("|")});?)`,
+  "gi"
+)
+
 function decodeHtmlEntitiesOnce(value) {
-  return String(value).replace(
-    /&(?:#x([0-9a-f]+);?|#([0-9]+);?|(colon|tab|newline|amp|lt|gt|quot|apos);?)/gi,
-    (match, hex, dec, named) => {
-      if (hex !== undefined) {
-        const code = Number.parseInt(hex, 16)
-        return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
-          ? String.fromCodePoint(code)
-          : ""
-      }
-      if (dec !== undefined) {
-        const code = Number.parseInt(dec, 10)
-        return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
-          ? String.fromCodePoint(code)
-          : ""
-      }
-      if (named !== undefined) {
-        return NAMED_ENTITY_MAP[named.toLowerCase()] ?? match
-      }
-      return match
+  return String(value).replace(NAMED_ENTITY_RE, (match, hex, dec, named) => {
+    if (hex !== undefined) {
+      const code = Number.parseInt(hex, 16)
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : ""
     }
+    if (dec !== undefined) {
+      const code = Number.parseInt(dec, 10)
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : ""
+    }
+    if (named !== undefined) {
+      return NAMED_ENTITY_MAP[named.toLowerCase()] ?? match
+    }
+    return match
+  })
+}
+
+function decodeHtmlEntities(value) {
+  let decoded = String(value)
+  for (let i = 0; i < 4; i += 1) {
+    const next = decodeHtmlEntitiesOnce(decoded)
+    if (next === decoded) break
+    decoded = next
+  }
+  return decoded
+}
+
+function isRestrictiveSandboxCsp(rawContent) {
+  if (typeof rawContent !== "string") return false
+  const normalized = decodeHtmlEntities(rawContent).toLowerCase().replace(/\s+/g, " ").trim()
+  if (!normalized) return false
+  return (
+    /(?:^|;\s*)default-src\s+'none'(?:\s*;|\s*$)/.test(normalized) &&
+    /(?:^|;\s*)script-src\s+'none'(?:\s*;|\s*$)/.test(normalized)
   )
+}
+
+function findRawtextEndTag(html, startIndex, lowerTagName) {
+  const needle = `</${lowerTagName}`
+  const lower = html.toLowerCase()
+  let searchFrom = startIndex
+  while (searchFrom < html.length) {
+    const idx = lower.indexOf(needle, searchFrom)
+    if (idx === -1) return null
+    const afterNameIdx = idx + needle.length
+    if (afterNameIdx >= html.length) return null
+    const boundary = html[afterNameIdx]
+    if (boundary === ">" || boundary === "/" || isAsciiWhitespace(boundary)) {
+      const closeGt = html.indexOf(">", afterNameIdx)
+      const endTagEnd = closeGt === -1 ? html.length : closeGt + 1
+      return { endTagStart: idx, endTagEnd }
+    }
+    searchFrom = afterNameIdx
+  }
+  return null
 }
 
 function isSmilAnimationTag(lowerTagName) {
@@ -131,14 +220,19 @@ function escapeAttrValue(value) {
 
 function isDangerousUrlValue(rawValue) {
   if (!rawValue) return false
-  const decoded = decodeHtmlEntitiesOnce(rawValue)
+  const decoded = decodeHtmlEntities(rawValue)
   const normalized = decoded.replace(/[\u0000-\u0020\u007f]+/g, "").toLowerCase()
   return (
     normalized.startsWith("javascript:") ||
     normalized.startsWith("vbscript:") ||
     normalized.startsWith("data:text/html") ||
     normalized.startsWith("data:image/svg+xml") ||
-    normalized.startsWith("data:application/xhtml+xml")
+    normalized.startsWith("data:application/xhtml+xml") ||
+    normalized.startsWith("data:text/xml") ||
+    normalized.startsWith("data:application/xml") ||
+    normalized.startsWith("data:text/javascript") ||
+    normalized.startsWith("data:application/javascript") ||
+    normalized.startsWith("data:text/ecmascript")
   )
 }
 
@@ -204,12 +298,33 @@ function sanitizeHtmlSinglePass(html, depth) {
       break
     }
 
-    // HTML comments (e.g. Svelte 5 hydration anchors <!--[-->, <!--]-->)
+    // HTML comments: preserve benign Svelte 5 / LiveView morphdom anchor comments
+    // (`<!---->`, `<!--[-->`, `<!--]-->`, `<!--[!-->`) while stripping abrupt
+    // (`<!-->`, `<!--->`, `--!>`) and tag-smuggling comments containing `<` or `>`.
     if (html.startsWith("<!--", lt)) {
-      const end = html.indexOf("-->", lt + 4)
-      const nextCursor = end === -1 ? len : end + 3
-      out += html.slice(lt, nextCursor)
-      cursor = nextCursor
+      if (html[lt + 4] === ">") {
+        cursor = lt + 5
+        continue
+      }
+      if (html.startsWith("->", lt + 4)) {
+        cursor = lt + 6
+        continue
+      }
+      const stdEnd = html.indexOf("-->", lt + 4)
+      const bangEnd = html.indexOf("--!>", lt + 4)
+      if (bangEnd !== -1 && (stdEnd === -1 || bangEnd < stdEnd)) {
+        cursor = bangEnd + 4
+        continue
+      }
+      if (stdEnd === -1) {
+        cursor = len
+        continue
+      }
+      const body = html.slice(lt + 4, stdEnd)
+      if (!body.includes("<") && !body.includes(">")) {
+        out += html.slice(lt, stdEnd + 3)
+      }
+      cursor = stdEnd + 3
       continue
     }
 
@@ -218,7 +333,9 @@ function sanitizeHtmlSinglePass(html, depth) {
     if (nextChar === "!" || nextChar === "?") {
       const end = html.indexOf(">", lt + 2)
       const nextCursor = end === -1 ? len : end + 1
-      out += html.slice(lt, nextCursor)
+      if (nextChar !== "?") {
+        out += html.slice(lt, nextCursor)
+      }
       cursor = nextCursor
       continue
     }
@@ -232,7 +349,7 @@ function sanitizeHtmlSinglePass(html, depth) {
       const closeTagName = html.slice(nameStart, nameEnd).toLowerCase()
       const gt = html.indexOf(">", nameEnd)
       const nextCursor = gt === -1 ? len : gt + 1
-      if (closeTagName !== "script") {
+      if (!ALL_STRIPPED_TAGS.has(closeTagName)) {
         out += html.slice(lt, nextCursor)
       }
       cursor = nextCursor
@@ -252,21 +369,29 @@ function sanitizeHtmlSinglePass(html, depth) {
     const tagName = html.slice(lt + 1, nameEnd)
     const lowerTagName = tagName.toLowerCase()
 
-    if (lowerTagName === "script") {
+    if (STRIPPED_BLOCK_TAGS.has(lowerTagName)) {
       const openEnd = findTagEndRespectingQuotes(html, nameEnd)
-      const closeMatch = /<\/script\s*>/i.exec(html.slice(openEnd))
+      const closeRe = new RegExp(`</${lowerTagName}\\s*>`, "i")
+      const closeMatch = closeRe.exec(html.slice(openEnd))
       if (closeMatch) {
         cursor = openEnd + closeMatch.index + closeMatch[0].length
       } else {
-        // Stray unclosed `<script ...>` tag: drop the tag itself without eating siblings
+        // Stray unclosed dangerous tag: drop the tag itself without eating siblings
         cursor = openEnd
       }
+      continue
+    }
+
+    if (STRIPPED_VOID_TAGS.has(lowerTagName)) {
+      cursor = findTagEndRespectingQuotes(html, nameEnd)
       continue
     }
 
     let pos = nameEnd
     let modified = false
     let selfClosing = false
+    let metaHttpEquiv = null
+    let metaContent = null
     const keptAttrs = []
 
     while (pos < len) {
@@ -338,7 +463,10 @@ function sanitizeHtmlSinglePass(html, depth) {
 
       if (INLINE_EVENT_ATTR_RE.test(lowerAttr)) {
         const isAllowedSvelteReplay =
-          hasValue && SVELTE_REPLAY_ATTRS.has(lowerAttr) && rawValue === SVELTE_REPLAY_VALUE
+          hasValue &&
+          SVELTE_REPLAY_SAFE_TAGS.has(lowerTagName) &&
+          SVELTE_REPLAY_ATTRS.has(lowerAttr) &&
+          rawValue === SVELTE_REPLAY_VALUE
         if (isAllowedSvelteReplay) {
           keptAttrs.push(attrSlice)
         } else {
@@ -357,12 +485,20 @@ function sanitizeHtmlSinglePass(html, depth) {
         continue
       }
 
+      if (lowerTagName === "meta") {
+        if (lowerAttr === "http-equiv") {
+          metaHttpEquiv = hasValue ? decodeHtmlEntities(rawValue) : ""
+        } else if (lowerAttr === "content") {
+          metaContent = hasValue ? rawValue : ""
+        }
+      }
+
       if (lowerAttr === "srcdoc") {
         if (!hasValue || depth >= MAX_SRCDOC_DEPTH) {
           modified = true
           continue
         }
-        const decodedDoc = decodeHtmlEntitiesOnce(rawValue)
+        const decodedDoc = decodeHtmlEntities(rawValue)
         const sanitizedDoc = sanitizeTrustedHtmlInternal(decodedDoc, depth + 1)
         if (sanitizedDoc !== decodedDoc) {
           modified = true
@@ -376,12 +512,45 @@ function sanitizeHtmlSinglePass(html, depth) {
       keptAttrs.push(attrSlice)
     }
 
+    if (lowerTagName === "meta" && metaHttpEquiv !== null) {
+      const isAllowedEmailCsp =
+        metaHttpEquiv.trim().toLowerCase() === "content-security-policy" &&
+        isRestrictiveSandboxCsp(metaContent)
+      if (!isAllowedEmailCsp) {
+        cursor = pos
+        continue
+      }
+    }
+
     if (!modified) {
       out += html.slice(lt, pos)
     } else {
       const attrsPart = keptAttrs.length > 0 ? ` ${keptAttrs.join(" ")}` : ""
       const closingPart = selfClosing ? " /" : ""
       out += `<${tagName}${attrsPart}${closingPart}>`
+    }
+
+    if (!selfClosing && RAWTEXT_RCDATA_TAGS.has(lowerTagName)) {
+      const endMatch = findRawtextEndTag(html, pos, lowerTagName)
+      if (endMatch) {
+        const inner = html.slice(pos, endMatch.endTagStart)
+        if (lowerTagName === "noscript" || lowerTagName === "iframe") {
+          out += sanitizeTrustedHtmlInternal(inner, depth + 1)
+        } else {
+          out += inner
+        }
+        out += html.slice(endMatch.endTagStart, endMatch.endTagEnd)
+        cursor = endMatch.endTagEnd
+      } else {
+        const rest = html.slice(pos)
+        if (lowerTagName === "noscript" || lowerTagName === "iframe") {
+          out += sanitizeTrustedHtmlInternal(rest, depth + 1)
+        } else {
+          out += rest
+        }
+        cursor = len
+      }
+      continue
     }
 
     cursor = pos
@@ -395,19 +564,29 @@ function sanitizeTrustedHtmlInternal(rawHtml, depth) {
   let html = String(rawHtml)
   if (html.length === 0) return ""
 
+  let converged = false
   for (let pass = 0; pass < MAX_SANITIZE_PASSES; pass += 1) {
     const prev = html
-    html = html.replace(SCRIPT_BLOCK_RE, "")
+    html = html
+      .replace(UNSAFE_HTML_COMMENT_RE, "")
+      .replace(SCRIPT_BLOCK_RE, "")
+      .replace(DANGEROUS_BLOCK_RE, "")
+      .replace(DANGEROUS_VOID_RE, "")
     html = sanitizeHtmlSinglePass(html, depth)
     html = html
+      .replace(UNSAFE_HTML_COMMENT_RE, "")
       .replace(SCRIPT_BLOCK_RE, "")
-      .replace(STRAY_SCRIPT_OPEN_RE, "")
-      .replace(STRAY_SCRIPT_UNCLOSED_RE, "")
-      .replace(STRAY_SCRIPT_CLOSE_RE, "")
-    if (html === prev) break
+      .replace(DANGEROUS_BLOCK_RE, "")
+      .replace(STRAY_DANGEROUS_OPEN_RE, "")
+      .replace(STRAY_DANGEROUS_UNCLOSED_RE, "")
+      .replace(STRAY_DANGEROUS_CLOSE_RE, "")
+    if (html === prev) {
+      converged = true
+      break
+    }
   }
 
-  return html
+  return converged ? html : ""
 }
 
 /**
@@ -491,12 +670,60 @@ function isAllowlistedScriptPathname(pathname) {
 }
 
 /**
+ * Explicitly allowlists a same-origin `blob:` script URL created by trusted
+ * internal callers (such as the WASM enclave dedicated Worker) so
+ * `validateTrustedScriptUrl` accepts ONLY registered blob script URLs and
+ * rejects arbitrary same-origin `blob:` URLs.
+ */
+export function registerAllowedBlobScriptUrl(rawUrl) {
+  if (rawUrl == null) {
+    throw new TypeError(UNTRUSTED_SCRIPT_URL_ERROR)
+  }
+  const urlStr = rawUrl instanceof URL ? rawUrl.href : String(rawUrl)
+  if (
+    !/^blob:/i.test(urlStr) ||
+    urlStr !== urlStr.trim() ||
+    CONTROL_CHAR_RE.test(urlStr) ||
+    urlStr.includes("\\")
+  ) {
+    throw new TypeError(UNTRUSTED_SCRIPT_URL_ERROR)
+  }
+  let parsed
+  try {
+    parsed = new URL(urlStr)
+  } catch {
+    throw new TypeError(UNTRUSTED_SCRIPT_URL_ERROR)
+  }
+  if (parsed.protocol !== "blob:" || !parsed.origin || parsed.origin === "null") {
+    throw new TypeError(UNTRUSTED_SCRIPT_URL_ERROR)
+  }
+  const expectedPrefix = `blob:${parsed.origin}/`
+  if (!urlStr.startsWith(expectedPrefix) || urlStr.length <= expectedPrefix.length) {
+    throw new TypeError(UNTRUSTED_SCRIPT_URL_ERROR)
+  }
+  allowedBlobScriptUrls.add(urlStr)
+  return urlStr
+}
+
+export function revokeAllowedBlobScriptUrl(rawUrl) {
+  if (rawUrl == null) return
+  const urlStr = rawUrl instanceof URL ? rawUrl.href : String(rawUrl)
+  allowedBlobScriptUrls.delete(urlStr)
+}
+
+export function isAllowedBlobScriptUrl(rawUrl) {
+  if (rawUrl == null) return false
+  const urlStr = rawUrl instanceof URL ? rawUrl.href : String(rawUrl)
+  return allowedBlobScriptUrls.has(urlStr)
+}
+
+/**
  * Validates a script or worker URL against Elektrine's Trusted Types allowlist.
  *
  * Accepts:
  * - Same-origin paths under `/assets/`, `/wasm/`, `/workers/`, `/vendor/`, or
  *   exact `/sw.js` (with optional `?query` / `#hash`, no `..` traversal, no `//`).
- * - Same-origin `blob:` URLs (`blob:${origin}/...`).
+ * - Same-origin `blob:` URLs explicitly registered via `registerAllowedBlobScriptUrl()`.
  *
  * Rejects everything else with `TypeError`.
  */
@@ -524,7 +751,7 @@ export function validateTrustedScriptUrl(rawUrl, origin) {
         : ""
   )
 
-  // Allow same-origin blob: URLs (used by Dedicated Enclave Worker & Vite workers)
+  // Allow ONLY explicitly registered same-origin blob: URLs (e.g. Dedicated Enclave Worker)
   if (/^blob:/i.test(urlStr)) {
     if (!effectiveOrigin) {
       throw new TypeError(UNTRUSTED_SCRIPT_URL_ERROR)
@@ -540,6 +767,9 @@ export function validateTrustedScriptUrl(rawUrl, origin) {
       throw new TypeError(UNTRUSTED_SCRIPT_URL_ERROR)
     }
     if (parsedBlob.protocol !== "blob:" || parsedBlob.origin !== effectiveOrigin) {
+      throw new TypeError(UNTRUSTED_SCRIPT_URL_ERROR)
+    }
+    if (!allowedBlobScriptUrls.has(urlStr)) {
       throw new TypeError(UNTRUSTED_SCRIPT_URL_ERROR)
     }
     return urlStr

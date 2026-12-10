@@ -29,6 +29,7 @@ import {
   verifySignedWebBundleSwbn,
 } from "../scripts/build_iwa.mjs";
 
+import { x25519 } from "@noble/curves/ed25519.js";
 import {
   AttestationError,
   DirectSocketError,
@@ -43,9 +44,11 @@ import {
   RA_TLS_RECORD_ALERT,
   RA_TLS_RECORD_CLIENT_ACK,
   computeRaTlsReportData,
+  createRaTlsRecordCipher,
   createUdpOrFallbackTransport,
   decodeClientHelloRecord,
   decodeNoxCell,
+  deriveRaTlsSessionKeys,
   encodeAttestationRecord,
   encodeNoxCell,
   extractWebBundleIdFromOrigin,
@@ -475,13 +478,10 @@ test("Integrity Block v2 Ed25519 sign + verify passes and rejects every tamper v
   const kp = generateEd25519KeyPair();
   const otherKp = generateEd25519KeyPair();
 
-  const wbn = buildWebBundleWbn(
-    [
-      { url: "/", body: "<!DOCTYPE html><div id=\"iwa-root\"></div>" },
-      { url: "/.well-known/manifest.webmanifest", body: "{\"name\":\"Elektrine\",\"version\":\"1.0.0\"}" },
-    ],
-    { primaryUrl: "/" },
-  );
+  const wbn = buildWebBundleWbn([
+    { url: "/", body: "<!DOCTYPE html><div id=\"iwa-root\"></div>" },
+    { url: "/.well-known/manifest.webmanifest", body: "{\"name\":\"Elektrine\",\"version\":\"1.0.0\"}" },
+  ]);
 
   const swbn = signWebBundleSwbn(wbn, {
     privateKeyPem: kp.privateKeyPem,
@@ -502,7 +502,21 @@ test("Integrity Block v2 Ed25519 sign + verify passes and rejects every tamper v
   assert.equal(ok.webBundleId, kp.webBundleId);
   assert.equal(ok.origin, kp.origin);
   assert.equal(ok.wbnByteLength, wbn.byteLength);
+  assert.equal(ok.primaryUrl, null);
   assert.equal(ok.entries.size, 2);
+
+  // 0. Signed Web Bundle with a `primary` section must be rejected (Chromium IWA requirement)
+  const wbnWithPrimary = buildWebBundleWbn(
+    [{ url: "/", body: "<!DOCTYPE html><div id=\"iwa-root\"></div>" }],
+    { primaryUrl: "/" },
+  );
+  const swbnWithPrimary = signWebBundleSwbn(wbnWithPrimary, {
+    privateKeyPem: kp.privateKeyPem,
+    publicKeyRaw32: kp.publicKeyRaw32,
+  });
+  const primaryRes = verifySignedWebBundleSwbn(swbnWithPrimary, kp.publicKeyRaw32);
+  assert.equal(primaryRes.ok, false);
+  assert.equal(primaryRes.reason, "unexpected_primary_url");
 
   // 1. Tamper 1 bit inside WBN body -> fails verification
   const tamperedBody = new Uint8Array(swbn);
@@ -644,35 +658,68 @@ test("DirectTcpChannel handles fragmented streams, bounded maxFrameBytes, and Ab
   await server.close();
 });
 
-test("openAttestedTcpChannel verifies real AMD SEV-SNP hardware chain + UKI measurement natively", async () => {
+test("openAttestedTcpChannel verifies real AMD SEV-SNP hardware chain + UKI measurement and encrypts traffic with X25519 + AES-256-GCM", async () => {
   const pair = createMockTcpPair();
   const expectedMeasurement = crypto.randomBytes(48);
   const expectedMeasurementHex = expectedMeasurement.toString("hex");
   const challengeBytes = new Uint8Array(crypto.randomBytes(32));
-  const peerBinding = encoder.encode("elektrine-ephemeral-x25519-pub");
-  const expectedReportData = await computeRaTlsReportData(challengeBytes, peerBinding);
-  const snp = buildSyntheticSevSnpAttestation({
-    reportData: expectedReportData,
-    measurement: expectedMeasurement,
-  });
+  const serverEphemeralSk = new Uint8Array(crypto.randomBytes(32));
+  const serverEphemeralPub = x25519.getPublicKey(serverEphemeralSk);
+
   let ackReceived = null;
+  let rawWireCiphertext = null;
+  let snpArkFp = null;
 
   const serverTask = (async () => {
     const srv = await DirectTcpChannel.fromAcceptedSocket(pair.serverSocket);
-    const { clientNonce } = decodeClientHelloRecord(await srv.readFrame());
+    const { clientNonce, clientEphemeralPub } = decodeClientHelloRecord(await srv.readFrame());
     assert.deepEqual(clientNonce, challengeBytes);
+    assert.equal(clientEphemeralPub.byteLength, 32);
+
+    const expectedReportData = await computeRaTlsReportData(
+      clientNonce,
+      serverEphemeralPub,
+      clientEphemeralPub,
+    );
+    const snp = buildSyntheticSevSnpAttestation({
+      reportData: expectedReportData,
+      measurement: expectedMeasurement,
+    });
+    snpArkFp = snp.arkFp;
 
     await srv.writeFrame(
       encodeAttestationRecord({
         report_b64: snp.reportB64,
         certBundle: snp.certBundle,
-        peer_binding_b64: Buffer.from(peerBinding).toString("base64"),
+        peer_x25519_pub_b64: Buffer.from(serverEphemeralPub).toString("base64"),
       }),
     );
 
     ackReceived = await srv.readFrame();
-    const appMsg = await srv.readFrame();
-    await srv.writeFrame(encoder.encode(`attested-echo:${decoder.decode(appMsg)}`));
+
+    const srvKeys = await deriveRaTlsSessionKeys({
+      localSecretKey: serverEphemeralSk,
+      remotePublicKey: clientEphemeralPub,
+      clientNonce,
+      clientPublicKey: clientEphemeralPub,
+      serverPublicKey: serverEphemeralPub,
+      role: "server",
+    });
+    const srvCipher = createRaTlsRecordCipher(srvKeys);
+
+    // Wire frame MUST be encrypted ciphertext (must NOT contain plaintext)
+    rawWireCiphertext = await srv.readFrame();
+    const appMsg = await srvCipher.openRecord(rawWireCiphertext);
+    const replyWire = await srvCipher.sealRecord(
+      encoder.encode(`attested-echo:${decoder.decode(appMsg)}`),
+    );
+    await srv.writeFrame(replyWire);
+
+    // Send a tampered ciphertext record -> client MUST fail closed with RA_TLS_DECRYPT_FAILED
+    const tamperedWire = new Uint8Array(await srvCipher.sealRecord(encoder.encode("tamper-test")));
+    tamperedWire[tamperedWire.byteLength - 1] ^= 0xff;
+    await srv.writeFrame(tamperedWire);
+
     await srv.close();
   })();
 
@@ -689,21 +736,46 @@ test("openAttestedTcpChannel verifies real AMD SEV-SNP hardware chain + UKI meas
     challengeBytes,
     expectedUkiMeasurements: [expectedMeasurementHex],
     hardwareVerifyOptions: {
-      pinnedArkFingerprints: { Milan: snp.arkFp },
+      pinnedArkFingerprints: {
+        get Milan() {
+          return snpArkFp;
+        },
+      },
     },
     tcpSocketCtor: MockTcpSocket,
   });
 
   assert.equal(channel.isAttested, true);
+  assert.equal(channel.isEncrypted, true);
   assert.equal(channel.measurementHex, expectedMeasurementHex);
   assert.equal(channel.attestation.generation, "Milan");
+  assert.equal(channel.attestation.encrypted, true);
+  assert.equal(channel.attestation.cipherSuite, "X25519-HKDF-SHA256-AES-256-GCM");
 
-  // Send authenticated application payload after RA-TLS attestation completes
-  await channel.writeFrame(encoder.encode("secret-session-init"));
+  // Raw unencrypted write()/readChunk() MUST be refused on attested channels
+  await assert.rejects(
+    () => channel.write(encoder.encode("plaintext-attempt")),
+    (err) => err instanceof DirectSocketError && err.code === "PLAINTEXT_FORBIDDEN_ON_ATTESTED_CHANNEL",
+  );
+
+  // Send authenticated + encrypted application payload after RA-TLS attestation completes
+  const secretPlaintext = "secret-session-init";
+  await channel.writeFrame(encoder.encode(secretPlaintext));
   const echo = await channel.readFrame();
-  assert.equal(decoder.decode(echo), "attested-echo:secret-session-init");
+  assert.equal(decoder.decode(echo), `attested-echo:${secretPlaintext}`);
+
+  // Tampered wire frame must fail AES-256-GCM authentication
+  await assert.rejects(
+    () => channel.readFrame(),
+    (err) => err instanceof DirectSocketError && err.code === "RA_TLS_DECRYPT_FAILED",
+  );
+
   await channel.close();
   await serverTask;
+
+  // Verify raw wire bytes did NOT transmit plaintext
+  assert.ok(rawWireCiphertext && rawWireCiphertext.byteLength > secretPlaintext.length);
+  assert.equal(Buffer.from(rawWireCiphertext).includes(Buffer.from(secretPlaintext)), false);
 
   assert.deepEqual(
     ackReceived,
@@ -711,20 +783,27 @@ test("openAttestedTcpChannel verifies real AMD SEV-SNP hardware chain + UKI meas
   );
 });
 
-test("openAttestedTcpChannel supports custom verifyAttestation hook alongside SNP measurement pin", async () => {
+test("openAttestedTcpChannel supports custom verifyAttestation hook alongside SNP measurement pin and encrypted session", async () => {
   const pair = createMockTcpPair();
   const expectedMeasurement = crypto.randomBytes(48);
   const expectedMeasurementHex = expectedMeasurement.toString("hex");
+  const serverSk = new Uint8Array(crypto.randomBytes(32));
+  const serverPub = x25519.getPublicKey(serverSk);
   let hookCalled = false;
 
   const serverTask = (async () => {
     const srv = await DirectTcpChannel.fromAcceptedSocket(pair.serverSocket);
-    const { clientNonce } = decodeClientHelloRecord(await srv.readFrame());
+    const { clientNonce, clientEphemeralPub } = decodeClientHelloRecord(await srv.readFrame());
     const snp = buildSyntheticSevSnpAttestation({
-      reportData: await computeRaTlsReportData(clientNonce),
+      reportData: await computeRaTlsReportData(clientNonce, serverPub, clientEphemeralPub),
       measurement: expectedMeasurement,
     });
-    await srv.writeFrame(encodeAttestationRecord({ report_b64: snp.reportB64 }));
+    await srv.writeFrame(
+      encodeAttestationRecord({
+        report_b64: snp.reportB64,
+        peer_x25519_pub_b64: Buffer.from(serverPub).toString("base64"),
+      }),
+    );
     await srv.readFrame(); // ClientAck
     await srv.close();
   })();
@@ -738,22 +817,25 @@ test("openAttestedTcpChannel supports custom verifyAttestation hook alongside SN
         return pair.clientSocket;
       }
     },
-    verifyAttestation: async ({ report, clientNonce }) => {
+    verifyAttestation: async ({ report, clientNonce, clientEphemeralPub, peerEphemeralPub }) => {
       hookCalled = true;
       assert.equal(report.measurementHex, expectedMeasurementHex);
       assert.equal(clientNonce.byteLength, 32);
+      assert.equal(clientEphemeralPub.byteLength, 32);
+      assert.deepEqual(peerEphemeralPub, serverPub);
       return { ok: true, generation: "Milan", policy: "custom-pinned" };
     },
   });
 
   assert.equal(hookCalled, true);
   assert.equal(channel.isAttested, true);
+  assert.equal(channel.isEncrypted, true);
   assert.equal(channel.attestation.verifierDetails.policy, "custom-pinned");
   await channel.close();
   await serverTask;
 });
 
-test("openAttestedTcpChannel fails closed on UKI mismatch, stale nonce, debug policy, or unverified sig", async () => {
+test("openAttestedTcpChannel fails closed on missing peer X25519 key, UKI mismatch, stale nonce, debug policy, or unverified sig", async () => {
   // 1. Empty expectedUkiMeasurements fails before opening socket
   let socketConstructed = false;
   await assert.rejects(
@@ -784,8 +866,8 @@ test("openAttestedTcpChannel fails closed on UKI mismatch, stale nonce, debug po
 
     const srvTask = (async () => {
       const srv = await DirectTcpChannel.fromAcceptedSocket(pair.serverSocket);
-      const { clientNonce } = decodeClientHelloRecord(await srv.readFrame());
-      const envelope = await buildEnvelope(clientNonce);
+      const { clientNonce, clientEphemeralPub } = decodeClientHelloRecord(await srv.readFrame());
+      const envelope = await buildEnvelope(clientNonce, clientEphemeralPub);
       await srv.writeFrame(encodeAttestationRecord(envelope));
       try {
         alertFrame = await srv.readFrame({ timeoutMs: 500 });
@@ -821,16 +903,33 @@ test("openAttestedTcpChannel fails closed on UKI mismatch, stale nonce, debug po
   const pinnedMeasurement = crypto.randomBytes(48);
   const pinnedHex = pinnedMeasurement.toString("hex");
   const rogueMeasurement = crypto.randomBytes(48);
+  const validPeerPub = x25519.getPublicKey(new Uint8Array(crypto.randomBytes(32)));
+  const validPeerPubB64 = Buffer.from(validPeerPub).toString("base64");
 
-  // 2. Wrong UKI measurement -> UKI_MEASUREMENT_MISMATCH + alert sent
-  const wrongUki = await runRejectedScenario({
+  // 1b. Peer omits ephemeral X25519 key (refuse unencrypted channel) -> MISSING_PEER_EPHEMERAL_KEY
+  const noPeerKey = await runRejectedScenario({
     pinnedHex,
     buildEnvelope: async (nonce) => {
       const snp = buildSyntheticSevSnpAttestation({
         reportData: await computeRaTlsReportData(nonce),
-        measurement: rogueMeasurement,
+        measurement: pinnedMeasurement,
       });
       return { report_b64: snp.reportB64 };
+    },
+    verifyAttestation: () => ({ ok: true }),
+  });
+  assert.ok(noPeerKey.thrown instanceof AttestationError);
+  assert.equal(noPeerKey.thrown.code, "MISSING_PEER_EPHEMERAL_KEY");
+
+  // 2. Wrong UKI measurement -> UKI_MEASUREMENT_MISMATCH + alert sent
+  const wrongUki = await runRejectedScenario({
+    pinnedHex,
+    buildEnvelope: async (nonce, clientPub) => {
+      const snp = buildSyntheticSevSnpAttestation({
+        reportData: await computeRaTlsReportData(nonce, validPeerPub, clientPub),
+        measurement: rogueMeasurement,
+      });
+      return { report_b64: snp.reportB64, peer_x25519_pub_b64: validPeerPubB64 };
     },
     verifyAttestation: () => ({ ok: true }),
   });
@@ -846,7 +945,7 @@ test("openAttestedTcpChannel fails closed on UKI mismatch, stale nonce, debug po
         reportData: crypto.randomBytes(64),
         measurement: pinnedMeasurement,
       });
-      return { report_b64: snp.reportB64 };
+      return { report_b64: snp.reportB64, peer_x25519_pub_b64: validPeerPubB64 };
     },
     verifyAttestation: () => ({ ok: true }),
   });
@@ -856,13 +955,13 @@ test("openAttestedTcpChannel fails closed on UKI mismatch, stale nonce, debug po
   // 4. Debug policy enabled in SEV-SNP report -> INVALID_SNP_REPORT
   const debugReport = await runRejectedScenario({
     pinnedHex,
-    buildEnvelope: async (nonce) => {
+    buildEnvelope: async (nonce, clientPub) => {
       const snp = buildSyntheticSevSnpAttestation({
-        reportData: await computeRaTlsReportData(nonce),
+        reportData: await computeRaTlsReportData(nonce, validPeerPub, clientPub),
         measurement: pinnedMeasurement,
         policy: 0x30000n | (1n << 19n),
       });
-      return { report_b64: snp.reportB64 };
+      return { report_b64: snp.reportB64, peer_x25519_pub_b64: validPeerPubB64 };
     },
     verifyAttestation: () => ({ ok: true }),
   });
@@ -873,12 +972,16 @@ test("openAttestedTcpChannel fails closed on UKI mismatch, stale nonce, debug po
   // 5. Unpinned ARK fingerprint in certBundle -> HARDWARE_CHAIN_FAILED
   const unpinnedArk = await runRejectedScenario({
     pinnedHex,
-    buildEnvelope: async (nonce) => {
+    buildEnvelope: async (nonce, clientPub) => {
       const snp = buildSyntheticSevSnpAttestation({
-        reportData: await computeRaTlsReportData(nonce),
+        reportData: await computeRaTlsReportData(nonce, validPeerPub, clientPub),
         measurement: pinnedMeasurement,
       });
-      return { report_b64: snp.reportB64, certBundle: snp.certBundle };
+      return {
+        report_b64: snp.reportB64,
+        certBundle: snp.certBundle,
+        peer_x25519_pub_b64: validPeerPubB64,
+      };
     },
   });
   assert.ok(unpinnedArk.thrown instanceof AttestationError);
@@ -888,16 +991,25 @@ test("openAttestedTcpChannel fails closed on UKI mismatch, stale nonce, debug po
   // 6. Missing both certBundle and custom verifier -> UNVERIFIED_ATTESTATION_SIGNATURE
   const unverified = await runRejectedScenario({
     pinnedHex,
-    buildEnvelope: async (nonce) => {
+    buildEnvelope: async (nonce, clientPub) => {
       const snp = buildSyntheticSevSnpAttestation({
-        reportData: await computeRaTlsReportData(nonce),
+        reportData: await computeRaTlsReportData(nonce, validPeerPub, clientPub),
         measurement: pinnedMeasurement,
       });
-      return { report_b64: snp.reportB64 };
+      return { report_b64: snp.reportB64, peer_x25519_pub_b64: validPeerPubB64 };
     },
   });
   assert.ok(unverified.thrown instanceof AttestationError);
   assert.equal(unverified.thrown.code, "UNVERIFIED_ATTESTATION_SIGNATURE");
+});
+
+test("IwaApp.svelte is a focused offline cryptographic verifier without diagnostic clutter", () => {
+  const src = fs.readFileSync(path.join(__dirname, "IwaApp.svelte"), "utf8");
+  assert.match(src, /Elektrine Offline Verifier/);
+  assert.match(src, /runTransparencyVerificationSuite/);
+  assert.match(src, /createOriginFetch/);
+  assert.doesNotMatch(src, /Boot Local WASM Enclave/);
+  assert.doesNotMatch(src, /OHTTP Gateway Test/);
 });
 
 // ============================================================================

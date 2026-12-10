@@ -1,7 +1,7 @@
 {
   "name": "Elektrine",
   "short_name": "Elektrine",
-  "description": "Zero-trust Isolated Web App shell for Elektrine with Direct Sockets (RA-TLS TCP, 1024B Nox UDP, loopback bridge), local elektrine-wasm enclave, and OPFS Oblivious Container.",
+  "description": "Offline-signed Isolated Web App verifier for Elektrine cryptographic transparency proofs (OpenPGP, FIPS 204 ML-DSA-65, AMD SEV-SNP chains, UKI pins, Key Transparency, and release signatures).",
   "version": "1.0.0",
   "id": "/",
   "start_url": "/",
