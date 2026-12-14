@@ -1425,7 +1425,7 @@ export function createUdpOrFallbackTransport({
   remoteAddress,
   remotePort,
   ohttpRelayUrl = null,
-  ohttpGatewayConfigUrl = "/.well-known/ohttp-gateway",
+  ohttpGatewayConfigUrl = "/api/ohttp/config",
   fetchImpl = globalThis.fetch,
   udpSocketCtor,
   env = globalThis,

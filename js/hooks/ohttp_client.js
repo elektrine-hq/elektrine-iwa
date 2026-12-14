@@ -296,11 +296,176 @@ export async function ohttpFetch(relayUrl, keyConfig, reqOpts) {
   return decodeBhttpResponse(plainResBytes);
 }
 
+function decodeBase64ToBytes(b64) {
+  const clean = String(b64 || "").trim();
+  if (!clean) throw new Error("empty base64 OHTTP key config");
+  if (typeof Buffer !== "undefined") {
+    return new Uint8Array(Buffer.from(clean, "base64"));
+  }
+  const bin = atob(clean);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function bytesToHexLower(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+/**
+ * Verifies an attested relay's `ohttp_key_config_b64` bytes against its
+ * SEV-SNP measured `ohttp_sha256` hex digest before trusting it as Hop 1.
+ */
+export function verifyOhttpKeyConfigHash(keyConfigBytes, expectedSha256Hex) {
+  if (!expectedSha256Hex || typeof expectedSha256Hex !== "string") return true;
+  const expected = expectedSha256Hex.trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(expected)) return false;
+  const actual = bytesToHexLower(sha256(keyConfigBytes));
+  return actual === expected;
+}
+
+/**
+ * Selects two distinct AMD SEV-SNP attested relays `[hop1, hop2]` for 2-hop
+ * nested RFC 9458 OHTTP, strongly preferring distinct jurisdictions
+ * (`country_code`). Returns `null` if fewer than 2 valid relays are available.
+ */
+export function selectTwoHopRelayPair(relays) {
+  if (!Array.isArray(relays)) return null;
+  const usable = relays.filter(
+    (r) =>
+      r &&
+      r.sev_snp_attested === true &&
+      typeof r.hostname === "string" &&
+      r.hostname.trim() !== "" &&
+      typeof r.url === "string" &&
+      r.url.startsWith("https://"),
+  );
+  if (usable.length < 2) return null;
+
+  // Hop 1 must publish a verifiable ohttp_key_config_b64 + nested_url (/ohttp).
+  const hop1Candidates = usable.filter(
+    (r) =>
+      typeof r.nested_url === "string" &&
+      r.nested_url.startsWith("https://") &&
+      typeof r.ohttp_key_config_b64 === "string" &&
+      r.ohttp_key_config_b64.trim() !== "",
+  );
+  if (hop1Candidates.length === 0) return null;
+
+  const hop1 = hop1Candidates[Math.floor(Math.random() * hop1Candidates.length)];
+  const diffCountry = usable.filter(
+    (r) =>
+      r.hostname !== hop1.hostname &&
+      r.country_code &&
+      hop1.country_code &&
+      r.country_code !== hop1.country_code,
+  );
+  const hop2Pool =
+    diffCountry.length > 0 ? diffCountry : usable.filter((r) => r.hostname !== hop1.hostname);
+  if (hop2Pool.length === 0) return null;
+
+  const hop2 = hop2Pool[Math.floor(Math.random() * hop2Pool.length)];
+  return [hop1, hop2];
+}
+
+/**
+ * Performs 2-hop nested RFC 9458 OHTTP:
+ *   1. Encapsulates inner BHTTP under the Phoenix Gateway HPKE key.
+ *   2. Encapsulates outer BHTTP (`POST https://<hop2>/ohttp/relay`) under Hop 1's
+ *      SEV-SNP-attested HPKE key (verified against `hop1.ohttp_sha256`).
+ *   3. POSTs outer ciphertext to `hop1.nested_url` (`https://<hop1>/ohttp`).
+ *   4. Decapsulates outer BHTTP response, then decapsulates inner BHTTP response.
+ *
+ * Neither relay learns both the client IP and the inner request, and even if
+ * one relay and the gateway colluded, the other relay breaks the link.
+ */
+export async function ohttpTwoHopFetch(
+  hop1,
+  hop2,
+  gatewayKeyConfig,
+  reqOpts,
+  { fetchImpl = fetch, signal = null } = {},
+) {
+  const hop1KeyBytes = decodeBase64ToBytes(hop1.ohttp_key_config_b64);
+  if (hop1.ohttp_sha256 && !verifyOhttpKeyConfigHash(hop1KeyBytes, hop1.ohttp_sha256)) {
+    throw new Error("Hop 1 OHTTP key config SHA-256 mismatch against SEV-SNP attestation");
+  }
+  const hop1KeyConfig = parseOhttpKeyConfigList(hop1KeyBytes)[0];
+
+  const innerBhttp = padToBucket(encodeBhttpRequest(reqOpts), 256);
+  const { encapsulatedRequest: innerEnc, context: innerCtx } = await encapsulateOhttpRequest(
+    gatewayKeyConfig,
+    innerBhttp,
+  );
+
+  const outerBhttp = padToBucket(
+    encodeBhttpRequest({
+      method: "POST",
+      scheme: "https",
+      authority: hop2.hostname,
+      path: "/ohttp/relay",
+      headers: [
+        ["content-type", "message/ohttp-req"],
+        ["accept", "message/ohttp-res"],
+      ],
+      body: innerEnc,
+    }),
+    256,
+  );
+  const { encapsulatedRequest: outerEnc, context: outerCtx } = await encapsulateOhttpRequest(
+    hop1KeyConfig,
+    outerBhttp,
+  );
+
+  const init = {
+    method: "POST",
+    credentials: "omit",
+    headers: {
+      "content-type": "message/ohttp-req",
+      accept: "message/ohttp-res",
+    },
+    body: outerEnc,
+  };
+  if (signal) init.signal = signal;
+
+  const outerRes = await fetchImpl(hop1.nested_url, init);
+  if (!outerRes.ok) {
+    throw new Error(`OHTTP 2-hop Hop 1 failed with HTTP ${outerRes.status}`);
+  }
+  const outerEncRes = new Uint8Array(await outerRes.arrayBuffer());
+  const outerPlain = await decapsulateOhttpResponse(outerCtx, outerEncRes);
+  const hop2BhttpRes = decodeBhttpResponse(outerPlain);
+  if (hop2BhttpRes.status < 200 || hop2BhttpRes.status >= 300) {
+    throw new Error(`OHTTP 2-hop Hop 2 failed with HTTP ${hop2BhttpRes.status}`);
+  }
+  const innerPlain = await decapsulateOhttpResponse(innerCtx, hop2BhttpRes.body);
+  return decodeBhttpResponse(innerPlain);
+}
+
 /**
  * Reads `<meta name="elektrine-ohttp-relay" content="...">` when present.
  */
 export function discoverOhttpRelayUrl(doc = typeof document !== "undefined" ? document : null) {
   const el = doc?.querySelector?.('meta[name="elektrine-ohttp-relay"]');
+  const content = (el?.getAttribute?.("content") ?? el?.content ?? "").trim();
+  return content !== "" ? content : null;
+}
+
+/**
+ * Reads `<meta name="elektrine-ohttp-gateway-config" content="...">` when present.
+ * Points browsers to Phoenix's `/api/ohttp/config` so Confidential Edge's own
+ * `/.well-known/ohttp-gateway` key does not shadow Phoenix's `/api/ohttp` gateway key.
+ */
+export function discoverOhttpGatewayConfigUrl(
+  doc = typeof document !== "undefined" ? document : null,
+) {
+  const el = doc?.querySelector?.('meta[name="elektrine-ohttp-gateway-config"]');
   const content = (el?.getAttribute?.("content") ?? el?.content ?? "").trim();
   return content !== "" ? content : null;
 }
@@ -453,7 +618,9 @@ function encodeBodyToBytes(body) {
 export function createOhttpFetch(options = {}) {
   const {
     relayUrl = "/api/ohttp",
-    gatewayConfigUrl = "/.well-known/ohttp-gateway",
+    gatewayConfigUrl = discoverOhttpGatewayConfigUrl() || "/.well-known/ohttp-gateway",
+    relaysDirectoryUrl = "/api/ohttp/relays",
+    twoHop = false,
     authority = typeof location !== "undefined" ? location.host : "",
     fetchImpl = fetch,
     requireExternalRelay = false,
@@ -476,6 +643,28 @@ export function createOhttpFetch(options = {}) {
       : !externalRelayConfigured;
 
   let cachedKeyConfigPromise = null;
+  let cachedRelaysPromise = null;
+
+  async function loadTwoHopPair() {
+    if (!twoHop || !relaysDirectoryUrl) return null;
+    if (!cachedRelaysPromise) {
+      cachedRelaysPromise = (async () => {
+        const res = await fetchImpl(relaysDirectoryUrl, {
+          method: "GET",
+          credentials: "omit",
+          headers: { accept: "application/json" },
+        });
+        if (!res.ok) return [];
+        const data = await res.json();
+        return Array.isArray(data?.relays) ? data.relays : [];
+      })().catch(() => {
+        cachedRelaysPromise = null;
+        return [];
+      });
+    }
+    const relays = await cachedRelaysPromise;
+    return selectTwoHopRelayPair(relays);
+  }
 
   async function loadKeyConfig() {
     if (!cachedKeyConfigPromise) {
@@ -527,14 +716,24 @@ export function createOhttpFetch(options = {}) {
       const keyConfig = await loadKeyConfig();
       const acceptHeader = path === "/api/kt/checkpoint" ? "text/plain" : "application/json";
       const bhttpHeaders = normalizeBhttpHeaders(init?.headers, acceptHeader);
-      const rawReq = encodeBhttpRequest({
+      const reqOpts = {
         method,
         scheme: "https",
         authority,
         path,
         headers: bhttpHeaders,
         body: bodyBytes,
-      });
+      };
+      const twoHopPair = await loadTwoHopPair();
+      if (twoHopPair) {
+        const [hop1, hop2] = twoHopPair;
+        const bhttpRes = await ohttpTwoHopFetch(hop1, hop2, keyConfig, reqOpts, {
+          fetchImpl,
+          signal: init?.signal || null,
+        });
+        return buildBhttpFetchResponse(bhttpRes);
+      }
+      const rawReq = encodeBhttpRequest(reqOpts);
       const padded = padToBucket(rawReq, 256);
       const { encapsulatedRequest, context } = await encapsulateOhttpRequest(keyConfig, padded);
       const relayInit = {

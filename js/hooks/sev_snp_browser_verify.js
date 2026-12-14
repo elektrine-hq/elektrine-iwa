@@ -45,7 +45,7 @@ export const PINNED_AMD_ARK_FINGERPRINTS = Object.freeze({
 export const MIN_TCB_FLOORS = Object.freeze({
   Milan: { blSpl: 4, teeSpl: 0, snpSpl: 24, ucodeSpl: 213 },
   Genoa: { blSpl: 10, teeSpl: 0, snpSpl: 24, ucodeSpl: 84 },
-  Turin: { blSpl: 4, teeSpl: 0, snpSpl: 4, ucodeSpl: 16 },
+  Turin: { fmcSpl: 0, blSpl: 4, teeSpl: 0, snpSpl: 4, ucodeSpl: 16 },
 });
 
 // SHA-256 of the raw 1,952-byte FIPS 204 ML-DSA-65 canary public key
@@ -63,6 +63,7 @@ const OID_SHA512 = "2.16.840.1.101.3.4.2.3";
 const OID_BASIC_CONSTRAINTS = "2.5.29.19";
 
 const OID_AMD_BL_SPL = "1.3.6.1.4.1.3704.1.3.1";
+const OID_AMD_FMC_SPL = "1.3.6.1.4.1.3704.1.3.9";
 const OID_AMD_TEE_SPL = "1.3.6.1.4.1.3704.1.3.2";
 const OID_AMD_SNP_SPL = "1.3.6.1.4.1.3704.1.3.3";
 const OID_AMD_UCODE_SPL = "1.3.6.1.4.1.3704.1.3.8";
@@ -452,9 +453,18 @@ async function verifyX509Signature(cert, issuerCert) {
   return false;
 }
 
-function decodeTcb(bytes, offset) {
+function decodeTcb(bytes, offset, gen = "Milan") {
   const slice = bytes.subarray(offset, offset + 8);
   if (slice.every((b) => b === 0)) return null;
+  if (gen === "Turin") {
+    return {
+      fmcSpl: slice[0],
+      blSpl: slice[1],
+      teeSpl: slice[2],
+      snpSpl: slice[3],
+      ucodeSpl: slice[7],
+    };
+  }
   return {
     blSpl: slice[0],
     teeSpl: slice[1],
@@ -465,6 +475,12 @@ function decodeTcb(bytes, offset) {
 
 function checkTcbFloor(tcb, floor) {
   if (!tcb || !floor) return true;
+  if (
+    typeof floor.fmcSpl === "number" &&
+    (typeof tcb.fmcSpl !== "number" || tcb.fmcSpl < floor.fmcSpl)
+  ) {
+    return false;
+  }
   return (
     tcb.blSpl >= floor.blSpl &&
     tcb.teeSpl >= floor.teeSpl &&
@@ -524,6 +540,7 @@ export function parseSevSnpReport(reportB64) {
     return { ok: false, reason: "zero_chip_id" };
   }
 
+  const currentTcb = decodeTcb(bytes, 0x38);
   const reportedTcb = {
     blSpl: bytes[REPORT_REPORTED_TCB_OFFSET],
     teeSpl: bytes[REPORT_REPORTED_TCB_OFFSET + 1],
@@ -533,16 +550,26 @@ export function parseSevSnpReport(reportB64) {
   const committedTcb = decodeTcb(bytes, REPORT_COMMITTED_TCB_OFFSET);
   const launchTcb = decodeTcb(bytes, REPORT_LAUNCH_TCB_OFFSET);
 
+  const platformInfo = view.getBigUint64(0x40, true);
+  const smtAllowed = ((policy >> 16n) & 1n) === 1n;
+  const platformSmtEnabled = (platformInfo & 1n) === 1n;
+  const smtDisabledVerified = !smtAllowed && !platformSmtEnabled;
+
   return {
     ok: true,
     rawBytes: bytes,
     signedBody: bytes.subarray(0, SEV_SNP_SIGNED_BODY_BYTES),
     version,
     policy,
+    platformInfo,
+    smtAllowed,
+    platformSmtEnabled,
+    smtDisabledVerified,
     vmpl,
     reportData,
     measurementHex: bytesToHex(measurementBytes),
     chipId,
+    currentTcb,
     reportedTcb,
     committedTcb,
     launchTcb,
@@ -586,10 +613,24 @@ export async function verifySevSnpHardwareChain(parsedReport, certBundle, opts =
   if (!floor) {
     return { ok: false, reason: "unknown_tcb_floor" };
   }
-  if (!checkTcbFloor(parsedReport.committedTcb, floor)) {
+  const currentTcb = decodeTcb(parsedReport.rawBytes, 0x38, gen);
+  const reportedTcb = decodeTcb(parsedReport.rawBytes, REPORT_REPORTED_TCB_OFFSET, gen) || {
+    fmcSpl: gen === "Turin" ? 0 : null,
+    blSpl: 0,
+    teeSpl: 0,
+    snpSpl: 0,
+    ucodeSpl: 0,
+  };
+  const committedTcb = decodeTcb(parsedReport.rawBytes, REPORT_COMMITTED_TCB_OFFSET, gen);
+  const launchTcb = decodeTcb(parsedReport.rawBytes, REPORT_LAUNCH_TCB_OFFSET, gen);
+
+  if (!checkTcbFloor(currentTcb, floor)) {
+    return { ok: false, reason: "current_tcb_below_minimum_floor" };
+  }
+  if (!checkTcbFloor(committedTcb, floor)) {
     return { ok: false, reason: "committed_tcb_below_minimum_floor" };
   }
-  if (!checkTcbFloor(parsedReport.launchTcb, floor)) {
+  if (!checkTcbFloor(launchTcb, floor)) {
     return { ok: false, reason: "launch_tcb_below_minimum_floor" };
   }
   // Match server-side `Elektrine.Security.SevSnp.verify_all_tcb_floors/3`:
@@ -601,13 +642,13 @@ export async function verifySevSnpHardwareChain(parsedReport, certBundle, opts =
   // are present and pass the full Milan floor, allow `reportedTcb.snpSpl >= 23`.
   const reportedFloor =
     gen === "Milan" &&
-    parsedReport.committedTcb &&
-    parsedReport.launchTcb &&
+    committedTcb &&
+    launchTcb &&
     !opts.minTcbFloors &&
     floor.snpSpl === 24
       ? { ...floor, snpSpl: 23 }
       : floor;
-  if (!checkTcbFloor(parsedReport.reportedTcb, reportedFloor)) {
+  if (!checkTcbFloor(reportedTcb, reportedFloor)) {
     return { ok: false, reason: "tcb_below_minimum_floor" };
   }
 
@@ -634,7 +675,7 @@ export async function verifySevSnpHardwareChain(parsedReport, certBundle, opts =
     return { ok: false, reason: "invalid_x509_der" };
   }
 
-  if (!ark.isCa || !ask.isCa) {
+  if (!ark.isCa || !ask.isCa || vcek.isCa) {
     return { ok: false, reason: "invalid_ca_constraints" };
   }
   for (const cert of [ark, ask, vcek]) {
@@ -656,11 +697,19 @@ export async function verifySevSnpHardwareChain(parsedReport, certBundle, opts =
 
   // Verify VCEK AMD custom OIDs match report chip_id and reported_tcb.
   const vcekHwid = vcek.extensions.get(OID_AMD_HWID);
-  if (!vcekHwid || !bytesEqual(vcekHwid, parsedReport.chipId)) {
+  if (gen === "Turin") {
+    for (let i = 8; i < parsedReport.chipId.length; i += 1) {
+      if (parsedReport.chipId[i] !== 0) {
+        return { ok: false, reason: "invalid_turin_chip_id_padding" };
+      }
+    }
+  }
+  const expectedHwid = gen === "Turin" ? parsedReport.chipId.subarray(0, 8) : parsedReport.chipId;
+  if (!vcekHwid || !bytesEqual(vcekHwid, expectedHwid)) {
     return { ok: false, reason: "hwid_mismatch" };
   }
   try {
-    const tcb = parsedReport.reportedTcb;
+    const tcb = reportedTcb;
     if (parseDerUnsignedInt(vcek.extensions.get(OID_AMD_BL_SPL)) !== tcb.blSpl) {
       return { ok: false, reason: "bl_spl_mismatch" };
     }
@@ -672,6 +721,15 @@ export async function verifySevSnpHardwareChain(parsedReport, certBundle, opts =
     }
     if (parseDerUnsignedInt(vcek.extensions.get(OID_AMD_UCODE_SPL)) !== tcb.ucodeSpl) {
       return { ok: false, reason: "ucode_spl_mismatch" };
+    }
+    if (gen === "Turin") {
+      if (
+        typeof tcb.fmcSpl !== "number" ||
+        !vcek.extensions.get(OID_AMD_FMC_SPL) ||
+        parseDerUnsignedInt(vcek.extensions.get(OID_AMD_FMC_SPL)) !== tcb.fmcSpl
+      ) {
+        return { ok: false, reason: "fmc_spl_mismatch" };
+      }
     }
   } catch {
     return { ok: false, reason: "invalid_vcek_tcb_extensions" };
@@ -703,7 +761,15 @@ export async function verifySevSnpHardwareChain(parsedReport, certBundle, opts =
     return { ok: false, reason: "invalid_report_signature" };
   }
 
-  return { ok: true, generation: gen };
+  if (opts.requireSmtDisabled === true && !parsedReport.smtDisabledVerified) {
+    return { ok: false, reason: "smt_enabled" };
+  }
+
+  return {
+    ok: true,
+    generation: gen,
+    smtDisabledVerified: parsedReport.smtDisabledVerified === true,
+  };
 }
 
 export async function verifySignedUkiPinsBytes(
@@ -738,14 +804,146 @@ export async function verifySignedUkiPinsBytes(
     return { ok: false, reason: "uki_pins_invalid_json" };
   }
   const set = new Set();
+  const byProfile = new Map();
+  const smtRequiredMeasurements = new Set();
   const items = Array.isArray(data?.measurements) ? data.measurements : [];
   for (const item of items) {
     const m = typeof item === "string" ? item : item?.measurement;
     if (typeof m === "string" && m.length === 96) {
-      set.add(m.toLowerCase());
+      const norm = m.toLowerCase();
+      set.add(norm);
+      if (item && typeof item === "object" && item.require_smt_disabled === true) {
+        smtRequiredMeasurements.add(norm);
+      }
+      const prof = typeof item?.profile === "string" ? item.profile.trim().toLowerCase() : null;
+      if (prof) {
+        if (!byProfile.has(prof)) byProfile.set(prof, new Set());
+        byProfile.get(prof).add(norm);
+      }
     }
   }
-  return { ok: true, measurements: set };
+  return { ok: true, measurements: set, byProfile, smtRequiredMeasurements };
+}
+
+function hexToBytes(hex) {
+  if (typeof hex !== "string" || hex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hex)) {
+    return null;
+  }
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i += 1) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+const ED25519_SPKI_PREFIX = new Uint8Array([
+  0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+]);
+
+/**
+ * Verifies detached Ed25519 threshold co-signatures (`uki_measurements.json.cosigs.json`)
+ * over `rawPinsBytes` against `trustedPubkeysHex` requiring at least `threshold`
+ * distinct verified co-signers.
+ */
+export async function verifyUkiPinCosignatures(
+  rawPinsBytes,
+  cosigsRaw,
+  trustedPubkeysHex = [],
+  threshold = 0,
+) {
+  const req = Number.isInteger(threshold) && threshold > 0 ? threshold : 0;
+  if (req === 0) {
+    return { ok: true, verifiedCount: 0, threshold: 0, verifiedPubkeys: [] };
+  }
+  const trusted = new Set(
+    (Array.isArray(trustedPubkeysHex) ? trustedPubkeysHex : [])
+      .map((entry) => {
+        const s = String(entry || "").trim();
+        const hex = s.includes(":") ? s.split(":").pop() : s;
+        return hex.trim().toLowerCase();
+      })
+      .filter((hex) => /^[0-9a-f]{64}$/.test(hex)),
+  );
+  if (trusted.size < req) {
+    return { ok: false, reason: "insufficient_trusted_cosigners", verifiedCount: 0, threshold: req };
+  }
+  if (!cosigsRaw) {
+    return { ok: false, reason: "missing_cosigs", verifiedCount: 0, threshold: req };
+  }
+  let parsed;
+  try {
+    parsed = typeof cosigsRaw === "string" ? JSON.parse(cosigsRaw) : cosigsRaw;
+  } catch {
+    return { ok: false, reason: "invalid_cosigs_json", verifiedCount: 0, threshold: req };
+  }
+  if (parsed?.version !== 1 || !Array.isArray(parsed?.signatures)) {
+    return { ok: false, reason: "invalid_cosigs_json", verifiedCount: 0, threshold: req };
+  }
+  const expectedSha = await sha256Hex(rawPinsBytes);
+  const declaredSha = String(parsed.payload_sha256 || "").trim().toLowerCase();
+  if (declaredSha !== expectedSha) {
+    return { ok: false, reason: "cosig_payload_hash_mismatch", verifiedCount: 0, threshold: req };
+  }
+  const msgBytes = new TextEncoder().encode(`elektrine-uki-pins-cosig-v1\n${expectedSha}`);
+  const verifiedPubkeys = new Set();
+  for (const sigEntry of parsed.signatures) {
+    const pubHex = String(sigEntry?.pubkey_hex || "").trim().toLowerCase();
+    const sigB64 = String(sigEntry?.sig_b64 || "").trim();
+    if (!trusted.has(pubHex) || verifiedPubkeys.has(pubHex)) continue;
+    const pubBytes = hexToBytes(pubHex);
+    const sigBytes = base64ToBytes(sigB64);
+    if (!pubBytes || pubBytes.length !== 32 || !sigBytes || sigBytes.length !== 64) continue;
+    const spki = new Uint8Array(ED25519_SPKI_PREFIX.length + 32);
+    spki.set(ED25519_SPKI_PREFIX, 0);
+    spki.set(pubBytes, ED25519_SPKI_PREFIX.length);
+    try {
+      const key = await crypto.subtle.importKey("spki", spki, { name: "Ed25519" }, false, [
+        "verify",
+      ]);
+      const ok = await crypto.subtle.verify({ name: "Ed25519" }, key, sigBytes, msgBytes);
+      if (ok) verifiedPubkeys.add(pubHex);
+    } catch {
+      // Ignore invalid key/signature entries and continue counting valid ones.
+    }
+  }
+  const sorted = [...verifiedPubkeys].sort();
+  if (sorted.length < req) {
+    return {
+      ok: false,
+      reason: "insufficient_cosignatures",
+      verifiedCount: sorted.length,
+      threshold: req,
+      verifiedPubkeys: sorted,
+    };
+  }
+  return { ok: true, verifiedCount: sorted.length, threshold: req, verifiedPubkeys: sorted };
+}
+
+const KIND_TO_UKI_PROFILES = Object.freeze({
+  edge_node: ["edge"],
+  mta_relay: ["mx"],
+  mta_outbound_relay: ["mx"],
+  maid_node: ["maid", "mx"],
+  kt_witness: ["mx", "edge", "witness"],
+  dedicated_node: ["node"],
+});
+
+/**
+ * Checks whether `measurementHex` is pinned for the expected UKI profile(s)
+ * corresponding to `kind`, preventing cross-profile pin confusion (e.g., an
+ * `edge` measurement passing verification for an `mx` relay).
+ * Fails closed on unknown `kind`.
+ */
+export function isMeasurementPinnedForKind(pinsResult, kind, measurementHex) {
+  if (!pinsResult || !measurementHex || typeof kind !== "string") return false;
+  const allowedProfiles = KIND_TO_UKI_PROFILES[kind];
+  if (!Array.isArray(allowedProfiles)) return false;
+  const norm = String(measurementHex).trim().toLowerCase();
+  const byProfile = pinsResult.byProfile;
+  if (byProfile instanceof Map && byProfile.size > 0) {
+    return allowedProfiles.some((prof) => byProfile.get(prof)?.has(norm));
+  }
+  return Boolean(pinsResult.measurements && pinsResult.measurements.has(norm));
 }
 
 export async function fetchAttestationLog(kind, subject, limit = 25) {
@@ -765,7 +963,11 @@ export async function fetchAttestationLog(kind, subject, limit = 25) {
   })
     .then((res) => (res.ok ? res.json() : null))
     .then((data) => (Array.isArray(data?.entries) ? data.entries : null))
-    .catch(() => null);
+    .catch(() => null)
+    .then((entries) => {
+      if (!entries) logCache.delete(cacheKey);
+      return entries;
+    });
 
   logCache.set(cacheKey, promise);
   return promise;
@@ -781,10 +983,30 @@ export async function fetchSevSnpCertBundle(ktPosition) {
     credentials: "same-origin",
   })
     .then((res) => (res.ok ? res.json() : null))
-    .catch(() => null);
+    .catch(() => null)
+    .then((bundle) => {
+      if (!bundle) certCache.delete(ktPosition);
+      return bundle;
+    });
 
   certCache.set(ktPosition, promise);
   return promise;
+}
+
+async function fetchAndVerifyUkiPinsOnce(cacheMode) {
+  const opts = { credentials: "same-origin", cache: cacheMode };
+  const [pinsRes, sigRes, keyRes] = await Promise.all([
+    fetch("/api/attestations/uki-pins", opts),
+    fetch("/api/attestations/uki-pins.mldsa65.sig", opts),
+    fetch("/canary-key.mldsa65.pem", opts),
+  ]);
+  if (!pinsRes.ok || !sigRes.ok || !keyRes.ok) {
+    return { ok: false, reason: "uki_pins_fetch_failed" };
+  }
+  const rawPins = new Uint8Array(await pinsRes.arrayBuffer());
+  const sigBytes = new Uint8Array(await sigRes.arrayBuffer());
+  const pemText = await keyRes.text();
+  return verifySignedUkiPinsBytes(rawPins, sigBytes, pemText);
 }
 
 /**
@@ -794,22 +1016,24 @@ export async function fetchSevSnpCertBundle(ktPosition) {
  */
 export async function fetchUkiPinnedMeasurements() {
   if (ukiPinsPromise) return ukiPinsPromise;
-  ukiPinsPromise = Promise.all([
-    fetch("/api/attestations/uki-pins", { credentials: "same-origin" }),
-    fetch("/api/attestations/uki-pins.mldsa65.sig", { credentials: "same-origin" }),
-    fetch("/canary-key.mldsa65.pem", { credentials: "same-origin" }),
-  ])
-    .then(async ([pinsRes, sigRes, keyRes]) => {
-      if (!pinsRes.ok || !sigRes.ok || !keyRes.ok) {
-        return { ok: false, reason: "uki_pins_fetch_failed" };
+  const promise = (async () => {
+    try {
+      const first = await fetchAndVerifyUkiPinsOnce("no-cache");
+      if (first.ok) return first;
+      // Retry once bypassing browser cache in case a deploy rotated pins+sig mid-flight.
+      if (first.reason === "uki_pins_mldsa65_signature_invalid") {
+        return await fetchAndVerifyUkiPinsOnce("reload");
       }
-      const rawPins = new Uint8Array(await pinsRes.arrayBuffer());
-      const sigBytes = new Uint8Array(await sigRes.arrayBuffer());
-      const pemText = await keyRes.text();
-      return verifySignedUkiPinsBytes(rawPins, sigBytes, pemText);
-    })
-    .catch(() => ({ ok: false, reason: "uki_pins_fetch_error" }));
-  return ukiPinsPromise;
+      return first;
+    } catch {
+      return { ok: false, reason: "uki_pins_fetch_error" };
+    }
+  })().then((res) => {
+    if (!res?.ok) ukiPinsPromise = null;
+    return res;
+  });
+  ukiPinsPromise = promise;
+  return promise;
 }
 
 export function buildCanonicalPayload(version, fields) {

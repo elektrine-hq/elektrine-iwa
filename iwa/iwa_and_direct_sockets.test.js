@@ -568,6 +568,7 @@ test("IWA manifest.webmanifest and index.html enforce zero-inline-script & Direc
   assert.deepEqual(manifest.permissions_policy["direct-sockets"], ["self"]);
   assert.deepEqual(manifest.permissions_policy["direct-sockets-private"], ["self"]);
   assert.deepEqual(manifest.permissions_policy["cross-origin-isolated"], ["self"]);
+  assert.deepEqual(manifest.permissions_policy["clipboard-write"], ["self"]);
 
   assert.match(html, /rel="manifest"\s+href="\/\.well-known\/manifest\.webmanifest"/);
   assert.match(html, /<script\s+type="module"\s+src="\.\/iwa_app\.js"><\/script>/);

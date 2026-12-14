@@ -2,7 +2,7 @@
   "name": "Elektrine",
   "short_name": "Elektrine",
   "description": "Offline-signed Isolated Web App verifier for Elektrine cryptographic transparency proofs (OpenPGP, FIPS 204 ML-DSA-65, AMD SEV-SNP chains, UKI pins, Key Transparency, and release signatures).",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "id": "/",
   "start_url": "/",
   "scope": "/",
@@ -13,7 +13,8 @@
   "permissions_policy": {
     "direct-sockets": ["self"],
     "direct-sockets-private": ["self"],
-    "cross-origin-isolated": ["self"]
+    "cross-origin-isolated": ["self"],
+    "clipboard-write": ["self"]
   },
   "icons": [
     {

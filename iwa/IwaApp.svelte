@@ -37,7 +37,8 @@
   let report = $state(null);
   let errorMsg = $state(null);
   let filterMode = $state("all");
-  let copied = $state(false);
+  let copyStatus = $state("idle");
+  let bundleCopied = $state(false);
   let abortController = null;
 
   let activeSections = $derived(report ? report.sections : liveSections);
@@ -155,17 +156,71 @@
     }
   }
 
+  async function writeClipboardText(text) {
+    if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // Fall through to execCommand fallback below.
+      }
+    }
+    if (typeof document === "undefined" || !document.body) return false;
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.left = "-9999px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    } finally {
+      ta.remove();
+    }
+    return ok;
+  }
+
   async function copyReportJson() {
     if (!report) return;
-    try {
-      await navigator.clipboard?.writeText?.(JSON.stringify(report, null, 2));
-      copied = true;
+    const ok = await writeClipboardText(JSON.stringify(report, null, 2));
+    copyStatus = ok ? "copied" : "failed";
+    setTimeout(() => {
+      copyStatus = "idle";
+    }, 2000);
+  }
+
+  async function copyBundleId() {
+    if (!activeBundleId) return;
+    const ok = await writeClipboardText(activeBundleId);
+    bundleCopied = ok;
+    if (ok) {
       setTimeout(() => {
-        copied = false;
+        bundleCopied = false;
       }, 1500);
-    } catch {
-      copied = false;
     }
+  }
+
+  function downloadReportJson() {
+    if (!report || typeof document === "undefined") return;
+    const blob = new Blob([JSON.stringify(report, null, 2) + "\n"], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `elektrine-verification-report-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   function badgeClass(status) {
@@ -242,7 +297,17 @@
         <dt>Bundle version</dt>
         <dd>v{BUILD_VERSION}</dd>
         <dt>Web Bundle ID</dt>
-        <dd>{activeBundleId}</dd>
+        <dd>
+          <span>{activeBundleId}</span>
+          <button
+            type="button"
+            class="ov-btn ov-btn-ghost ov-btn-sm"
+            style="margin-left: 8px; height: 22px; padding: 0 8px; font-size: 11px;"
+            onclick={copyBundleId}
+          >
+            {bundleCopied ? "Copied" : "Copy"}
+          </button>
+        </dd>
         <dt>Active origin</dt>
         <dd>{originUrl || `isolated-app://${activeBundleId}/`}</dd>
       </dl>
@@ -340,14 +405,28 @@
       </button>
     </div>
 
-    <button
-      type="button"
-      class="ov-btn ov-btn-sm"
-      disabled={!report}
-      onclick={copyReportJson}
-    >
-      {copied ? "Copied JSON" : "Copy Report JSON"}
-    </button>
+    <div class="ov-filters">
+      <button
+        type="button"
+        class="ov-btn ov-btn-sm"
+        disabled={!report}
+        onclick={copyReportJson}
+      >
+        {copyStatus === "copied"
+          ? "Copied JSON"
+          : copyStatus === "failed"
+            ? "Copy blocked; use Download"
+            : "Copy Report JSON"}
+      </button>
+      <button
+        type="button"
+        class="ov-btn ov-btn-sm"
+        disabled={!report}
+        onclick={downloadReportJson}
+      >
+        Download JSON
+      </button>
+    </div>
   </div>
 
   <div class="ov-sections">
@@ -419,7 +498,7 @@
     {#if !running && report && filteredSections.length === 0}
       <div class="ov-empty">
         {filterMode === "fail"
-          ? "No failed checks — every cryptographic check passed."
+          ? "No failed checks - every cryptographic check passed."
           : "No checks match this filter."}
       </div>
     {/if}
