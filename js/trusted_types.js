@@ -58,6 +58,8 @@ const SVELTE_REPLAY_SAFE_TAGS = new Set([
 const SVELTE_REPLAY_VALUE = "this.__e=event"
 const STRIPPED_BLOCK_TAGS = new Set(["script", "object", "xmp", "noembed", "noframes"])
 const STRIPPED_VOID_TAGS = new Set(["embed", "base"])
+const FOREIGN_CONTAINER_TAGS = new Set(["svg", "math"])
+const FOREIGN_STRIPPED_BLOCK_TAGS = new Set(["style", "foreignobject"])
 const RAWTEXT_RCDATA_TAGS = new Set(["style", "textarea", "title", "noscript", "iframe"])
 const ALL_STRIPPED_TAGS = new Set([...STRIPPED_BLOCK_TAGS, ...STRIPPED_VOID_TAGS])
 const INLINE_EVENT_ATTR_RE = /^on[a-z]+$/
@@ -204,9 +206,23 @@ function findRawtextEndTag(html, startIndex, lowerTagName) {
   return null
 }
 
-function isSmilAnimationTag(lowerTagName) {
+function getLocalTagName(lowerTagName) {
   const colonIdx = lowerTagName.lastIndexOf(":")
-  const localName = colonIdx === -1 ? lowerTagName : lowerTagName.slice(colonIdx + 1)
+  return colonIdx === -1 ? lowerTagName : lowerTagName.slice(colonIdx + 1)
+}
+
+function escapeRawtextInner(lowerTagName, text) {
+  if (lowerTagName === "style") {
+    return text.replace(/</g, "\\3c ")
+  }
+  if (lowerTagName === "title" || lowerTagName === "textarea") {
+    return text.replace(/</g, "&lt;")
+  }
+  return text
+}
+
+function isSmilAnimationTag(lowerTagName) {
+  const localName = getLocalTagName(lowerTagName)
   return localName === "set" || localName.startsWith("animate")
 }
 
@@ -280,6 +296,7 @@ function sanitizeHtmlSinglePass(html, depth) {
   let out = ""
   let cursor = 0
   const len = html.length
+  const foreignStack = []
 
   while (cursor < len) {
     const lt = html.indexOf("<", cursor)
@@ -347,9 +364,21 @@ function sanitizeHtmlSinglePass(html, depth) {
       let nameEnd = nameStart
       while (nameEnd < len && isTagNameChar(html[nameEnd])) nameEnd += 1
       const closeTagName = html.slice(nameStart, nameEnd).toLowerCase()
+      const closeLocalName = getLocalTagName(closeTagName)
       const gt = html.indexOf(">", nameEnd)
       const nextCursor = gt === -1 ? len : gt + 1
-      if (!ALL_STRIPPED_TAGS.has(closeTagName)) {
+      const inForeignContent = foreignStack.length > 0
+      if (FOREIGN_CONTAINER_TAGS.has(closeLocalName)) {
+        const matchIdx = foreignStack.lastIndexOf(closeLocalName)
+        if (matchIdx !== -1) {
+          foreignStack.length = matchIdx
+        }
+      }
+      if (
+        !ALL_STRIPPED_TAGS.has(closeTagName) &&
+        !ALL_STRIPPED_TAGS.has(closeLocalName) &&
+        !(inForeignContent && FOREIGN_STRIPPED_BLOCK_TAGS.has(closeLocalName))
+      ) {
         out += html.slice(lt, nextCursor)
       }
       cursor = nextCursor
@@ -368,21 +397,27 @@ function sanitizeHtmlSinglePass(html, depth) {
     while (nameEnd < len && isTagNameChar(html[nameEnd])) nameEnd += 1
     const tagName = html.slice(lt + 1, nameEnd)
     const lowerTagName = tagName.toLowerCase()
+    const localTagName = getLocalTagName(lowerTagName)
+    const inForeignContent = foreignStack.length > 0
 
-    if (STRIPPED_BLOCK_TAGS.has(lowerTagName)) {
+    if (
+      STRIPPED_BLOCK_TAGS.has(lowerTagName) ||
+      STRIPPED_BLOCK_TAGS.has(localTagName) ||
+      (inForeignContent && FOREIGN_STRIPPED_BLOCK_TAGS.has(localTagName))
+    ) {
       const openEnd = findTagEndRespectingQuotes(html, nameEnd)
-      const closeRe = new RegExp(`</${lowerTagName}\\s*>`, "i")
-      const closeMatch = closeRe.exec(html.slice(openEnd))
-      if (closeMatch) {
-        cursor = openEnd + closeMatch.index + closeMatch[0].length
-      } else {
-        // Stray unclosed dangerous tag: drop the tag itself without eating siblings
+      const isSelfClosingTag = /\/\s*>$/.test(html.slice(lt, openEnd))
+      if (isSelfClosingTag) {
         cursor = openEnd
+      } else {
+        const endMatch = findRawtextEndTag(html, openEnd, lowerTagName)
+        // Stray unclosed dangerous tag: drop the tag itself without eating siblings
+        cursor = endMatch ? endMatch.endTagEnd : openEnd
       }
       continue
     }
 
-    if (STRIPPED_VOID_TAGS.has(lowerTagName)) {
+    if (STRIPPED_VOID_TAGS.has(lowerTagName) || STRIPPED_VOID_TAGS.has(localTagName)) {
       cursor = findTagEndRespectingQuotes(html, nameEnd)
       continue
     }
@@ -530,14 +565,20 @@ function sanitizeHtmlSinglePass(html, depth) {
       out += `<${tagName}${attrsPart}${closingPart}>`
     }
 
-    if (!selfClosing && RAWTEXT_RCDATA_TAGS.has(lowerTagName)) {
+    if (!selfClosing && FOREIGN_CONTAINER_TAGS.has(localTagName)) {
+      foreignStack.push(localTagName)
+      cursor = pos
+      continue
+    }
+
+    if (!selfClosing && foreignStack.length === 0 && RAWTEXT_RCDATA_TAGS.has(lowerTagName)) {
       const endMatch = findRawtextEndTag(html, pos, lowerTagName)
       if (endMatch) {
         const inner = html.slice(pos, endMatch.endTagStart)
         if (lowerTagName === "noscript" || lowerTagName === "iframe") {
           out += sanitizeTrustedHtmlInternal(inner, depth + 1)
         } else {
-          out += inner
+          out += escapeRawtextInner(lowerTagName, inner)
         }
         out += html.slice(endMatch.endTagStart, endMatch.endTagEnd)
         cursor = endMatch.endTagEnd
@@ -546,7 +587,7 @@ function sanitizeHtmlSinglePass(html, depth) {
         if (lowerTagName === "noscript" || lowerTagName === "iframe") {
           out += sanitizeTrustedHtmlInternal(rest, depth + 1)
         } else {
-          out += rest
+          out += escapeRawtextInner(lowerTagName, rest)
         }
         cursor = len
       }
